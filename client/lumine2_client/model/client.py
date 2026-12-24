@@ -28,6 +28,7 @@ import orjson
 import requests
 
 from lumine2_client.paths import CLIENT_ROOT
+from lumine2_client.model.action_protocol import STEP_MS_RANGE
 
 _DOTENV_LOADED = False
 
@@ -315,6 +316,13 @@ class ModelClient:
                     and type(quality) is int and 1 <= quality <= 100):
                 self.frame_input = (width, height, quality)
                 config["input_frame"] = advertised
+        if "step_ms" in health:
+            step_ms = health["step_ms"]
+            if type(step_ms) is not int or not STEP_MS_RANGE[0] <= step_ms <= STEP_MS_RANGE[1]:
+                raise RuntimeError(
+                    f"Server /health step_ms must be an integer between {STEP_MS_RANGE[0]} "
+                    f"and {STEP_MS_RANGE[1]}")
+            config["step_ms"] = step_ms
         if type(config["force_thinking_steps"]) is not int:
             raise RuntimeError("Server /health must expose integer force_thinking_steps")
         if reasoning:

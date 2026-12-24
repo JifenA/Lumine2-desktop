@@ -9,6 +9,17 @@ import re
 OBS_FPS = 5
 ACTION_FPS = 30
 NUM_CHUNK = ACTION_FPS // OBS_FPS
+DEFAULT_STEP_MS = 200
+STEP_MS_RANGE = (100, 1000)
+
+
+def step_timing(step_ms=DEFAULT_STEP_MS):
+    """Return (obs_fps, action_fps, slice_ms) for a per-step duration in ms."""
+    if type(step_ms) is not int or not STEP_MS_RANGE[0] <= step_ms <= STEP_MS_RANGE[1]:
+        raise ValueError(f"Step duration must be an integer between {STEP_MS_RANGE[0]} "
+                         f"and {STEP_MS_RANGE[1]} ms")
+    slice_ms = step_ms / NUM_CHUNK
+    return 1000 / step_ms, NUM_CHUNK * 1000 / step_ms, slice_ms
 
 
 def empty_action_batch():

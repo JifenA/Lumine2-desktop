@@ -95,7 +95,7 @@ def _post_verify_transition_kernel(
         mtp_cur = tl.load(MtpSeq_ptr)
         tl.store(MtpSeq_ptr, mtp_cur - drop_mtp)
 
-    # Pack compact int32[11] metadata for single pinned D2H copy at end of step.
+    # Pack compact int32[11] metadata for a single pageable D2H copy at end of step.
     tl.store(MetaOut_ptr + 0, a0)
     tl.store(MetaOut_ptr + 1, a1)
     tl.store(MetaOut_ptr + 2, a2)
@@ -269,8 +269,7 @@ def install(ex):
             for mid in (mid0, mid1, mid2):
                 assert mid.stride() == conv.stride() and mid.storage_offset() == 0
         ex._step_meta_dev = torch.zeros(11, dtype=torch.int32, device=ex.tok.device)
-        ex._step_meta_pin = torch.zeros(11, dtype=torch.int32, pin_memory=True)
-        ex._step_meta_event = torch.cuda.Event()
+        ex._step_meta_host = torch.zeros(11, dtype=torch.int32)
         ex._dummy_i8 = torch.zeros(1, dtype=torch.int8, device=ex.tok.device)
         ex._dummy_i32 = torch.zeros(1, dtype=torch.int32, device=ex.tok.device)
     ex._use_unified_step_graph = use_unified

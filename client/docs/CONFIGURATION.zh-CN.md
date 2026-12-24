@@ -55,6 +55,11 @@
       <td valign="top" style="overflow-wrap: anywhere;"><code>512</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>STEP_<wbr>MS</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">覆盖服务端 <code>/<wbr>health</code> 返回的 <code>step_<wbr>ms</code>，用于设置画面采样间隔与单步动作时长（100-1000 毫秒）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">服务端配置值（200）</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>MODEL_<wbr>TIMEOUT</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">请求超时（秒）</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>60</code></td>

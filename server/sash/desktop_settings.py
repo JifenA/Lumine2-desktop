@@ -89,6 +89,7 @@ LABELS = {
     "ACTION_FORMAT_GUARD": ("输出格式校验", "发现格式错误时重新生成。"),
     "MAX_DECODE_RETRIES": ("格式重试次数", "单轮生成格式错误时最多重试几次。"),
     "SERVER_MAX_OUTPUT_TOKENS": ("单轮输出上限", "给每次生成设 token 上限，0 为不限。"),
+    "STEP_MS": ("单步时长（毫秒）", "每次动作覆盖的时长；客户端按此调整画面采样和 6 个按键时间片（每片为时长÷6），默认 200。"),
     "ALLOW_CONTEXT_IMAGE_ECHO": ("上下文图像回传", "允许请求方取回模型缓存的原始画面。"),
     "OMP_NUM_THREADS": ("CPU 线程数", "推理和图像处理使用的 CPU 线程。"),
     "SKIP_ENGINE_WARMUP": ("跳过内核预热", "缩短启动，首次推理时再编译内核。"),
@@ -148,6 +149,7 @@ EN_LABELS = {
     "ACTION_FORMAT_GUARD": ("Output format validation", "Regenerate replies that fail format checks."),
     "MAX_DECODE_RETRIES": ("Format retry limit", "Maximum retries per reply when its format is invalid."),
     "SERVER_MAX_OUTPUT_TOKENS": ("Output token limit", "Limit tokens per response. Use 0 for no limit."),
+    "STEP_MS": ("Step duration (ms)", "Time each action step covers. The client scales frame sampling and the six key slices (duration / 6). Default 200."),
     "ALLOW_CONTEXT_IMAGE_ECHO": ("Return cached frames", "Allow the requester to retrieve original frames cached by the model."),
     "OMP_NUM_THREADS": ("CPU threads", "Threads used for inference and image processing."),
     "SKIP_ENGINE_WARMUP": ("Skip kernel warmup", "Start faster by compiling kernels during the first inference."),
@@ -190,11 +192,11 @@ EN_CONTROL_LABELS = {
 MINIMUMS = {
     "MAX_LEN": 1024, "TRAIN_LEN": 1, "ACTION_WINDOW_FRAMES": 1, "REASONING_HISTORY_ROUNDS": 0,
     "REASONING_REFRESH_EVERY": 0, "VISION_CACHE_MAX_ENTRIES": 1, "MTP_LOCAL_MAX_CHUNK": 1,
-    "MTP_KV_LEN": 1, "MAX_DECODE_RETRIES": 0, "SERVER_MAX_OUTPUT_TOKENS": 0,
+    "MTP_KV_LEN": 1, "MAX_DECODE_RETRIES": 0, "SERVER_MAX_OUTPUT_TOKENS": 0, "STEP_MS": 100,
     "OMP_NUM_THREADS": 1, "FUSED_DECODE_NSPLIT": 1, "SASH_FREE_MARGIN_GB": 0.25,
     "SASH_GPU_BUDGET_GB": 0.25, "SASH_RUNTIME_RESERVE_GB": 0,
 }
-MAXIMUMS = {"SASH_FREE_MARGIN_GB": 8.6, "MAX_LEN": 131072, "FUSED_DECODE_NSPLIT": 128}
+MAXIMUMS = {"SASH_FREE_MARGIN_GB": 8.6, "MAX_LEN": 131072, "FUSED_DECODE_NSPLIT": 128, "STEP_MS": 1000}
 POSITIVE = {key for key in LABELS if key.endswith(("TEMPERATURE", "TOP_P"))}
 MAXIMUMS.update({key: 1 for key in POSITIVE if key.endswith("TOP_P")})
 

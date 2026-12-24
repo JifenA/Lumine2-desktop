@@ -1,6 +1,7 @@
 """Command line, prompt loading, and startup for the evaluation loop."""
 
 import argparse
+import os
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 from lumine2_client.config import CONFIG_PATH, apply_config
 from lumine2_client.env.game_windows import WindowTarget
 from lumine2_client.env.stop_hotkey import StopController
-from lumine2_client.model.action_protocol import ACTION_FPS, OBS_FPS
+from lumine2_client.model.action_protocol import DEFAULT_STEP_MS, NUM_CHUNK, STEP_MS_RANGE, step_timing
 from lumine2_client.model.interruptible import InterruptibleModel
 from lumine2_client.paths import PROMPT_ROOT
 
@@ -108,6 +109,42 @@ def load_prompt(game, mode):
     return body + "\n\n" + ending
 
 
+def apply_step_timing(prompt, step_ms):
+    """Rewrite the prompt's 200 ms / 33 ms timing contract for a custom step."""
+    if step_ms == DEFAULT_STEP_MS:
+        return prompt
+    slice_ms = round(step_ms / NUM_CHUNK, 1)
+    slice_text = str(int(slice_ms)) if slice_ms == int(slice_ms) else f"{slice_ms:g}"
+    for old, new in (("200ms", f"{step_ms}ms"), ("200 ms", f"{step_ms} ms"),
+                     ("33ms", f"{slice_text}ms"), ("33 ms", f"{slice_text} ms")):
+        prompt = prompt.replace(old, new)
+    return prompt
+
+
+STEP_MS_ENV = "LUMINE_STEP_MS"
+
+
+def resolve_step_ms(server_config, environ=None):
+    """Return the step duration: LUMINE_STEP_MS overrides /health step_ms."""
+    env = os.environ if environ is None else environ
+    raw = env.get(STEP_MS_ENV, "").strip()
+    if not raw:
+        return server_config.get("step_ms", DEFAULT_STEP_MS)
+    try:
+        step_ms = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{STEP_MS_ENV} must be an integer between "
+                           f"{STEP_MS_RANGE[0]} and {STEP_MS_RANGE[1]} ms, got {raw!r}") from exc
+    if not STEP_MS_RANGE[0] <= step_ms <= STEP_MS_RANGE[1]:
+        raise RuntimeError(f"{STEP_MS_ENV} must be an integer between "
+                           f"{STEP_MS_RANGE[0]} and {STEP_MS_RANGE[1]} ms, got {step_ms}")
+    server_step_ms = server_config.get("step_ms", DEFAULT_STEP_MS)
+    if step_ms != server_step_ms:
+        print(f"Step duration override: {STEP_MS_ENV}={step_ms} ms "
+              f"(server reports {server_step_ms} ms)", flush=True)
+    return step_ms
+
+
 def build_system_prompt(template, instruction, history_rounds=None):
     """Fill the runtime placeholders of a complete system prompt template."""
     if "<instruction>" not in template:
@@ -140,7 +177,13 @@ def run_evaluation(run_loop, argv=None):
     try:
         with StopController() as stop, make_model_client() as client:
             server_config = stop.call(client.check_server_config, log_path=save_path)
-            prompt = load_prompt(args.game, client.mode)
+            step_ms = resolve_step_ms(server_config)
+            try:
+                obs_fps, action_fps, slice_ms = step_timing(step_ms)
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid server step_ms {step_ms!r}: {exc}") from exc
+            print(f"Step duration: {step_ms} ms ({NUM_CHUNK} slices of {slice_ms:g} ms)", flush=True)
+            prompt = apply_step_timing(load_prompt(args.game, client.mode), step_ms)
             system_prompt = build_system_prompt(
                 prompt, args.instruction, server_config.get("reasoning_history_rounds"))
             model = InterruptibleModel(client, stop)
@@ -153,7 +196,7 @@ def run_evaluation(run_loop, argv=None):
             else:
                 print(f"Model ready; switch to the open game within {args.start_delay:g}s.", flush=True)
             stop.wait(args.start_delay)
-            game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
+            game = GeneralGameEnv(obs_fps=obs_fps, action_fps=action_fps,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
                                   process_name=args.process_name, window_target=args.window_target)
             try:

@@ -649,12 +649,11 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         lw = W()
         lw.norm1 = t(lp + "input_layernorm.weight")
         lw.norm2 = t(lp + "post_attention_layernorm.weight")
-        # Keep a host copy for dynamic residency. Prefer pinned memory for layers
-        # that start out streaming, since they transfer on every inference pass.
+        # Keep a pageable host copy for dynamic residency so the OS can swap it out
+        # when a streamed layer's host copy is not actively needed.
         streamed = None
         if offloading:
-            streamed = offload.Streamed(slot, "attn" if i in ATTN_LAYERS else "gdn",
-                                       pin_host=not plan.layer_on_gpu[i])
+            streamed = offload.Streamed(slot, "attn" if i in ATTN_LAYERS else "gdn")
         host = streamed is not None
         gate_fp8, gate_s = q_row(lp + "mlp.gate_proj.weight", host)
         up_fp8,   up_s   = q_row(lp + "mlp.up_proj.weight", host)
@@ -785,7 +784,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
                 if pad_k > matrices["fc2_fp8"].shape[1]:
                     matrices["fc2_fp8"] = F.pad(matrices["fc2_fp8"], (0, pad_k - matrices["fc2_fp8"].shape[1])).contiguous()
                 if vit_slot is not None:
-                    vs = offload.Streamed(vit_slot, "vit", pin_host=not plan.vit_on_gpu)
+                    vs = offload.Streamed(vit_slot, "vit")
                     for name, tensor in matrices.items():
                         vs.put(name, tensor)
                     vs.attach(vb)
@@ -2470,7 +2469,7 @@ class GraphExecutor:
             # Unified device-driven full-step CUDA graph:
             # 1-launch pre-step setup -> single unified replay (d1/d2 + main + sampler
             # + device KV/MTP/GDN conditional rollback + next-step d0 MTP + int32[11]
-            # metadata pack) -> single pinned async DMA + 1 event sync at end of step.
+            # metadata pack) -> single pageable D2H copy at end of step.
             from sash.kernels.decode_preamble_graph import unified_step_setup
             if getattr(self, "_tp2_coord", None) is not None:
                 # Zero-sync lock-free doorbell wake on the hot decode loop: Rank 1 already holds
@@ -2492,10 +2491,8 @@ class GraphExecutor:
                 self.spec_preamble_graph_r2.replay()
             else:
                 self.spec_preamble_graph.replay()
-            self._step_meta_pin.copy_(self._step_meta_dev, non_blocking=True)
-            self._step_meta_event.record()
-            self._step_meta_event.synchronize()
-            metadata = self._step_meta_pin.tolist()
+            self._step_meta_host.copy_(self._step_meta_dev)
+            metadata = self._step_meta_host.tolist()
             if self.action_grammar is not None and metadata[10]:
                 raise RuntimeError('Invalid action grammar state in verified prefix')
             accepts, sampled, draft_cpu = metadata[:3], metadata[3:7], metadata[7:10]

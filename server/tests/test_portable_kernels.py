@@ -209,17 +209,26 @@ class PortableAttentionFallbackTests(unittest.TestCase):
         reference = _ref_attention(q_fp8, k_fp8, v_fp8, causal=True)
         torch.testing.assert_close(actual.float(), reference.float(), atol=0.04, rtol=0)
 
-    def test_offload_embedding_reuses_pinned_staging_buffer(self):
+    def test_offload_host_buffers_are_pageable(self):
+        for shape, dtype in (((64, 64), torch.uint8), ((128, 256), torch.bfloat16)):
+            buffer = offload._host_buffer(shape, dtype=dtype)
+            self.assertEqual(tuple(buffer.shape), shape)
+            self.assertEqual(buffer.dtype, dtype)
+            self.assertFalse(buffer.is_pinned())
+
+    def test_offload_embedding_reuses_pageable_staging_buffer(self):
         class _W:
             pass
         w = _W()
         w.embed = torch.randn(64, 128, dtype=torch.bfloat16)
         ids1 = torch.tensor([[1, 5, 9, 13]], dtype=torch.long, device="cuda")
         ids2 = torch.tensor([[2, 6, 10, 14]], dtype=torch.long, device="cuda")
-        out1 = offload.embedding(w, ids1)
-        buf_ptr = offload._EMBED_STAGE.data_ptr()
-        out2 = offload.embedding(w, ids2)
-        self.assertEqual(offload._EMBED_STAGE.data_ptr(), buf_ptr)
+        with patch.object(offload, "_EMBED_STAGE", None):
+            out1 = offload.embedding(w, ids1)
+            buf_ptr = offload._EMBED_STAGE.data_ptr()
+            self.assertFalse(offload._EMBED_STAGE.is_pinned())
+            out2 = offload.embedding(w, ids2)
+            self.assertEqual(offload._EMBED_STAGE.data_ptr(), buf_ptr)
         self.assertTrue(torch.equal(out1.cpu(), w.embed[ids1.cpu()]))
         self.assertTrue(torch.equal(out2.cpu(), w.embed[ids2.cpu()]))
 
@@ -241,14 +250,14 @@ class PortableAttentionFallbackTests(unittest.TestCase):
         self.assertEqual(torch.stack([torch.stack(row) for row in sums]).tolist(),
                          [list(range(1,9))]*4)
 
-    def test_unavailable_pinned_memory_preserves_streamed_weights_and_embeddings(self):
+    def test_streamed_weights_and_embeddings_use_pageable_host_memory(self):
         empty = torch.empty
         pin_attempts = []
 
         def allocate(size, **kwargs):
             if kwargs.get("pin_memory"):
                 pin_attempts.append(size)
-                raise torch.OutOfMemoryError("injected pinned host allocation failure")
+                raise AssertionError("pinned host allocation must not be requested")
             return empty(size, **kwargs)
 
         slot = offload.Slot({"fp8": offload.Template([("matrix", (64, 64))])}, prefetch=True)
@@ -258,12 +267,12 @@ class PortableAttentionFallbackTests(unittest.TestCase):
             layers = []
             for i in range(3):
                 layer = SimpleNamespace()
-                streamed = offload.Streamed(slot, "fp8", pin_host=i != 0)
+                streamed = offload.Streamed(slot, "fp8")
                 self.assertFalse(streamed.host.is_pinned())
                 streamed.put("matrix", torch.full((64, 64), i + 1.0).to(torch.float8_e4m3fn))
                 streamed.attach(layer)
                 layers.append(layer)
-            self.assertEqual(pin_attempts, [64 * 64])
+            self.assertEqual(pin_attempts, [])
 
             layers[0]._streamed.promote(layers[0])
             for prefetch in (True, False):
@@ -277,9 +286,10 @@ class PortableAttentionFallbackTests(unittest.TestCase):
             w = SimpleNamespace(embed=table)
             self.assertTrue(torch.equal(offload.embedding(w, ids).cpu(), table[ids.cpu()]))
             self.assertTrue(torch.equal(offload.embedding(w, ids).cpu(), table[ids.cpu()]))
+            self.assertFalse(offload._EMBED_STAGE.is_pinned())
             longer = torch.arange(80, device="cuda") % table.shape[0]
             self.assertTrue(torch.equal(offload.embedding(w, longer).cpu(), table[longer.cpu()]))
-            self.assertEqual(pin_attempts, [64 * 64, (64, 128)])
+            self.assertEqual(pin_attempts, [])
 
 
 if __name__ == "__main__":

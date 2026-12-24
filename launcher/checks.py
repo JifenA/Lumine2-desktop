@@ -162,7 +162,7 @@ def check_memory() -> Check:
         ms = _memory()
     except OSError:
         return Check("ram", INFO, message("checks.memory.unavailable"))
-    # The pinned host footprint depends on which weights fit on the GPU.
+    # The host footprint depends on which weights fit on the GPU.
     title = message("checks.memory.capacity", fmt_bytes(ms.ullTotalPhys), fmt_bytes(ms.ullAvailPhys))
     return Check("ram", INFO, title, message("checks.memory.commit", fmt_bytes(ms.ullAvailPageFile)))
 

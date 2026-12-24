@@ -55,6 +55,11 @@ The client reads connection settings from environment variables. It also loads `
       <td valign="top" style="overflow-wrap: anywhere;"><code>512</code></td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>STEP_<wbr>MS</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Overrides the server's <code>/<wbr>health</code> <code>step_<wbr>ms</code> sampling interval and action step duration (100-1000 ms)</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Server value (200)</td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>MODEL_<wbr>TIMEOUT</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Request timeout in seconds</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>60</code></td>

@@ -449,6 +449,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">对每个请求的 max_<wbr>tokens 施加统一上限；0 表示不启用此上限。</td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">STEP_<wbr>MS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">200</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">客户端单步动作时长，单位为毫秒。服务端通过 /<wbr>health 下发该值，客户端启动时读取，并据此调整画面采样间隔和 6 个按键时间片（每片 STEP_<wbr>MS/<wbr>6 毫秒）。修改后需重启服务端和客户端生效。</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ALLOW_<wbr>CONTEXT_<wbr>IMAGE_<wbr>ECHO</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>

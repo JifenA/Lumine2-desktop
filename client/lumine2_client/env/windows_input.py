@@ -55,9 +55,61 @@
 """Windows scan-code keyboard and relative mouse input, adapted from PyDirectInput."""
 
 import ctypes
+from ctypes import wintypes
+import sys
 
-SendInput = ctypes.windll.user32.SendInput
-MapVirtualKey = ctypes.windll.user32.MapVirtualKeyW
+user32 = ctypes.windll.user32
+
+
+def _enable_dpi_awareness():
+    """Use physical screen pixels for window geometry, cursor and capture frames.
+
+    Without this the process is DPI-virtualized: GetClientRect/ClientToScreen
+    return logical pixels while DWM and Windows Graphics Capture report physical
+    pixels, which breaks client-area cropping and cursor confinement on scaled
+    displays.
+    """
+    try:
+        set_context = getattr(user32, "SetProcessDpiAwarenessContext", None)
+        if set_context is not None:
+            set_context.argtypes = [ctypes.c_void_p]
+            set_context.restype = wintypes.BOOL
+            if set_context(ctypes.c_void_p(-4)):  # PER_MONITOR_AWARE_V2
+                return
+        try:
+            if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:  # PER_MONITOR_DPI_AWARE
+                return
+        except Exception:
+            pass
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+if sys.platform == "win32":
+    _enable_dpi_awareness()
+
+SendInput = user32.SendInput
+MapVirtualKey = user32.MapVirtualKeyW
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClientRect.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
+user32.ClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
+user32.ClipCursor.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = wintypes.BOOL
+try:
+    _dwmapi = ctypes.windll.dwmapi
+    _dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                               ctypes.c_void_p, wintypes.DWORD]
+    _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+except OSError:
+    _dwmapi = None
 MAPVK_VK_TO_VSC = 0
 EXTENDED_KEY_OFFSET = 1024
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -268,3 +320,84 @@ def move_mouse(dx, dy):
 
 def scroll(clicks):
     return _send_mouse(0, 0, clicks * WHEEL_DELTA, MOUSEEVENTF_WHEEL)
+
+
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+
+
+def _rect_tuple(rect):
+    return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+
+def get_window_rect(hwnd):
+    """Return the window rectangle (left, top, right, bottom) in screen coordinates."""
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return _rect_tuple(rect)
+
+
+def get_visible_window_rect(hwnd):
+    """Return the visible window bounds, excluding invisible resize borders.
+
+    Windows Graphics Capture reports a window's visible bounds, which on
+    Windows 10/11 exclude the drop shadow and invisible resize borders that
+    GetWindowRect includes. Fall back to GetWindowRect when DWM is unavailable.
+    """
+    if _dwmapi is not None:
+        rect = wintypes.RECT()
+        result = _dwmapi.DwmGetWindowAttribute(
+            hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect))
+        if result == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return _rect_tuple(rect)
+    return get_window_rect(hwnd)
+
+
+def get_client_rect_on_screen(hwnd):
+    """Return the client area rectangle in screen coordinates (excludes title bar/borders)."""
+    rect = wintypes.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    origin = wintypes.POINT(0, 0)
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    width = int(rect.right - rect.left)
+    height = int(rect.bottom - rect.top)
+    return (int(origin.x), int(origin.y), int(origin.x) + width, int(origin.y) + height)
+
+
+def get_cursor_pos():
+    point = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (int(point.x), int(point.y))
+
+
+def set_cursor_pos(x, y):
+    return bool(user32.SetCursorPos(int(x), int(y)))
+
+
+def set_cursor_clip(rect):
+    """Confine the cursor to rect (screen coordinates), or None to release it."""
+    if rect is None:
+        return bool(user32.ClipCursor(None))
+    left, top, right, bottom = (int(value) for value in rect)
+    clip = wintypes.RECT(left, top, right, bottom)
+    return bool(user32.ClipCursor(ctypes.byref(clip)))
+
+
+def clamp_point_to_rect(x, y, rect, margin=1):
+    """Return the nearest point at least ``margin`` pixels inside rect."""
+    left, top, right, bottom = (int(value) for value in rect)
+    min_x, max_x = left + margin, max(right - 1 - margin, left + margin)
+    min_y, max_y = top + margin, max(bottom - 1 - margin, top + margin)
+    return (min(max(int(x), min_x), max_x), min(max(int(y), min_y), max_y))
+
+
+def clamp_cursor_to_rect(rect, margin=1):
+    """Move the cursor back inside rect when it has left the game client area."""
+    x, y = get_cursor_pos()
+    target_x, target_y = clamp_point_to_rect(x, y, rect, margin)
+    if (target_x, target_y) == (x, y):
+        return True
+    return set_cursor_pos(target_x, target_y)

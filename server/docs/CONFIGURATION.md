@@ -449,6 +449,12 @@ Request output limits, image-echo permissions, CPU threads and startup warmup. H
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Upper bound applied to every request&#x27;s max_<wbr>tokens; 0 disables.</td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">STEP_<wbr>MS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">200</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Client action step duration in milliseconds. Advertised at /<wbr>health; the client reads it at startup and scales frame sampling and its six action slices (STEP_<wbr>MS /<wbr> 6 ms each). Restart both server and client after changing it.</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ALLOW_<wbr>CONTEXT_<wbr>IMAGE_<wbr>ECHO</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>

@@ -28,6 +28,41 @@ MODIFIER_KEYS = frozenset({
 MAX_FRAME_AGE_SECONDS = 2
 
 
+def client_capture_crop(frame_shape, window_rect, client_rect):
+    """Return (x0, y0, x1, y1) that selects the game's client area in a capture.
+
+    Window capture includes the title bar and window borders, which shift the
+    16:9 view the model expects. Crop to the client rectangle to remove them.
+    If the capture already matches the client area, the whole frame is returned.
+    """
+    frame_height, frame_width = frame_shape[:2]
+    if frame_width <= 0 or frame_height <= 0:
+        return (0, 0, max(0, frame_width), max(0, frame_height))
+    win_w = window_rect[2] - window_rect[0]
+    win_h = window_rect[3] - window_rect[1]
+    client_w = client_rect[2] - client_rect[0]
+    client_h = client_rect[3] - client_rect[1]
+    if win_w <= 0 or win_h <= 0 or client_w <= 0 or client_h <= 0:
+        return (0, 0, frame_width, frame_height)
+    expected_window_h = frame_width * win_h / win_w
+    expected_client_h = frame_width * client_h / client_w
+    if abs(frame_height - expected_client_h) <= abs(frame_height - expected_window_h):
+        return (0, 0, frame_width, frame_height)
+    scale_x = frame_width / win_w
+    scale_y = frame_height / win_h
+    x0 = round((client_rect[0] - window_rect[0]) * scale_x)
+    y0 = round((client_rect[1] - window_rect[1]) * scale_y)
+    x1 = round((client_rect[2] - window_rect[0]) * scale_x)
+    y1 = round((client_rect[3] - window_rect[1]) * scale_y)
+    x0 = max(0, min(frame_width, x0))
+    y0 = max(0, min(frame_height, y0))
+    x1 = max(0, min(frame_width, x1))
+    y1 = max(0, min(frame_height, y1))
+    if x1 - x0 < frame_width * 0.5 or y1 - y0 < frame_height * 0.5:
+        return (0, 0, frame_width, frame_height)
+    return (x0, y0, x1, y1)
+
+
 class GameFocusLost(RuntimeError):
     """A batch may not continue after its game window loses the foreground."""
 
@@ -189,6 +224,9 @@ class GeneralGameEnv(gym.Env):
         self.window_target = window_target
         self._foreground = None
         self._observed_focus_generation = None
+        self._capture_geometry = None
+        self._cursor_clipped = False
+        self._cursor_clip_warned = False
 
     def _check_stop(self):
         if self.stop_event.is_set():
@@ -269,6 +307,7 @@ class GeneralGameEnv(gym.Env):
         # The bundled capture wheel maps an owned native frame. Its NumPy view
         # holds the owner alive even after the capture callback returns.
         snapshot = frame.view() if owned else frame.copy()
+        snapshot = self._crop_capture_to_client(snapshot)
         snapshot.flags.writeable = False
         with self.frame_lock:
             self.frame_buffer = snapshot
@@ -276,6 +315,30 @@ class GeneralGameEnv(gym.Env):
             self.frame_captured_monotonic = captured_monotonic
             self.frame_captured_at_unix = captured_at_unix
             self.frame_updated.set()
+
+    def _crop_capture_to_client(self, snapshot):
+        """Drop title bar/borders from window captures so the model sees client area only."""
+        if self.monitor_index is not None or self.game_hwnd is None:
+            return snapshot
+        try:
+            import win32gui
+            if not win32gui.IsWindow(self.game_hwnd):
+                return snapshot
+            window_rect = inputs.get_visible_window_rect(self.game_hwnd)
+            client_rect = inputs.get_client_rect_on_screen(self.game_hwnd)
+        except Exception:
+            return snapshot
+        frame_shape = snapshot.shape
+        crop = client_capture_crop(frame_shape, window_rect, client_rect)
+        geometry = (frame_shape, window_rect, client_rect, crop)
+        if geometry != self._capture_geometry:
+            self._capture_geometry = geometry
+            print(f"[capture] frame {frame_shape[1]}x{frame_shape[0]}, window {window_rect}, "
+                  f"client {client_rect}, crop {crop}", flush=True)
+        x0, y0, x1, y1 = crop
+        if crop == (0, 0, frame_shape[1], frame_shape[0]):
+            return snapshot
+        return snapshot[y0:y1, x0:x1]
 
     def _capture_failed(self, error):
         self.capture_error = error
@@ -356,11 +419,13 @@ class GeneralGameEnv(gym.Env):
         super().reset(seed=seed)
         self._check_stop()
         self._execute_no_op_action()
+        self._release_cursor_clip()
         self._stop_capture()
         if self._foreground is not None:
             self._foreground.close()
         self._foreground = None
         self._observed_focus_generation = None
+        self._capture_geometry = None
         self.capture_closed.clear()
         self.capture_error = None
         with self.frame_lock:
@@ -476,6 +541,34 @@ class GeneralGameEnv(gym.Env):
             self._wait(0.05)
         return True
 
+    def _confine_cursor_to_game(self):
+        """Clip the cursor to the focused game's client area; return that rect."""
+        if self.game_hwnd is None:
+            return None
+        import win32gui
+        if not win32gui.IsWindow(self.game_hwnd):
+            return None
+        if win32gui.GetForegroundWindow() != self.game_hwnd:
+            return None
+        try:
+            rect = inputs.get_client_rect_on_screen(self.game_hwnd)
+        except OSError:
+            return None
+        if rect[2] - rect[0] < 4 or rect[3] - rect[1] < 4:
+            return None
+        inputs.clamp_cursor_to_rect(rect)
+        if inputs.set_cursor_clip(rect):
+            self._cursor_clipped = True
+        elif not self._cursor_clip_warned:
+            self._cursor_clip_warned = True
+            print("[input] ClipCursor unavailable; clamping cursor before/after each mouse slice.", flush=True)
+        return rect
+
+    def _release_cursor_clip(self):
+        if self._cursor_clipped:
+            inputs.set_cursor_clip(None)
+            self._cursor_clipped = False
+
     def step(self, action, *, keep_inputs=None, focus_generation=None):
         """Execute every slice of one batch, optionally keeping inputs held.
 
@@ -489,14 +582,16 @@ class GeneralGameEnv(gym.Env):
             self._executing_realtime = True
             self._action_focus_generation = focus_generation
             self._check_realtime_input()
+            cursor_rect = self._confine_cursor_to_game()
             for slice_action in action:
-                self._execute_one_step(slice_action)
+                self._execute_one_step(slice_action, cursor_rect=cursor_rect)
             self._check_realtime_input()
             if keep_inputs is not None:
                 retain_inputs = bool(keep_inputs())
         finally:
             self._executing_realtime = False
             self._action_focus_generation = None
+            self._release_cursor_clip()
             if not retain_inputs:
                 self._execute_no_op_action()
 
@@ -517,7 +612,7 @@ class GeneralGameEnv(gym.Env):
             if not focused or (expected is not None and generation != expected):
                 raise GameFocusLost("Game focus changed during the action")
 
-    def _execute_one_step(self, action):
+    def _execute_one_step(self, action, *, cursor_rect=None):
         self._check_realtime_input()
         mouse, keys = action
         if (len(mouse) != 3 or any(isinstance(value, bool) or not isinstance(value, Integral)
@@ -537,9 +632,18 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
+            if cursor_rect is None and self.game_hwnd is not None:
+                try:
+                    cursor_rect = inputs.get_client_rect_on_screen(self.game_hwnd)
+                except OSError:
+                    cursor_rect = None
+            if cursor_rect is not None:
+                inputs.clamp_cursor_to_rect(cursor_rect)
             result = inputs.move_mouse(x, y)
             if result is False or result is None:
                 raise RuntimeError("Input mouse movement failed")
+            if cursor_rect is not None:
+                inputs.clamp_cursor_to_rect(cursor_rect)
         if wheel:
             self._check_realtime_input()
             result = inputs.scroll(clicks=int(wheel))
@@ -584,6 +688,7 @@ class GeneralGameEnv(gym.Env):
             try:
                 self._stop_capture()
             finally:
+                self._release_cursor_clip()
                 with self.frame_lock:
                     self.frame_buffer = None
                 if self._foreground is not None:

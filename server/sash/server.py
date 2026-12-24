@@ -2479,6 +2479,7 @@ async def health():
             "max_decode_retries": _max_decode_retries(),
             "last_compact_error": getattr(_state, "last_compact_error", None),
             "max_output_tokens": config.get_int("SERVER_MAX_OUTPUT_TOKENS") or None,
+            "step_ms": config.get_int("STEP_MS"),
             "reasoning_temperature": _executor.reasoning_temperature,
             "reasoning_top_p": _executor.reasoning_top_p,
             "action_temperature": _executor.action_temperature,

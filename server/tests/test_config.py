@@ -174,6 +174,19 @@ class DesktopSettingsTests(unittest.TestCase):
             self.assertEqual({key: os.environ[key] for key in desktop_settings.DESKTOP_DRAFT_DEFAULTS},
                              desktop_settings.DESKTOP_DRAFT_DEFAULTS)
 
+    def test_step_ms_profile_override_is_bounded(self):
+        profiles = desktop_settings.checked_profiles({"40": {"STEP_MS": 300}, "50": {}})
+        self.assertEqual(profiles["40"]["STEP_MS"], 300)
+        env = {}
+        desktop_settings.apply_profile(env, (8, 9), profiles)
+        self.assertEqual(config.get_int("STEP_MS", environ=env), 300)
+        env = {}
+        config.apply_defaults(env)
+        self.assertEqual(config.get_int("STEP_MS", environ=env), 200)
+        for invalid in (99, 1001, True, "300", 200.5):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                desktop_settings.checked_profiles({"40": {"STEP_MS": invalid}, "50": {}})
+
     def test_profile_saves_reject_runtime_owned_settings_and_invalid_values(self):
         for invalid in ({"TP_RANK": 1}, {"FUSED_FP8_DECODE": True}, {"MAX_LEN": True}, {"REASONING_TOP_P": 1.1}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):

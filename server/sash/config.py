@@ -155,6 +155,12 @@ SETTINGS: tuple[Setting, ...] = (
     _s("SERVER_MAX_OUTPUT_TOKENS", "int", "0", SERVER,
        "Upper bound applied to every request's max_tokens; 0 disables.",
        "对每个请求的 max_tokens 施加统一上限；0 表示不启用此上限。"),
+    _s("STEP_MS", "int", "200", SERVER,
+       "Client action step duration in milliseconds. Advertised at /health; the client "
+       "reads it at startup and scales frame sampling and its six action slices "
+       "(STEP_MS / 6 ms each). Restart both server and client after changing it.",
+       "客户端单步动作时长，单位为毫秒。服务端通过 /health 下发该值，客户端启动时读取，"
+       "并据此调整画面采样间隔和 6 个按键时间片（每片 STEP_MS/6 毫秒）。修改后需重启服务端和客户端生效。"),
     _s("ALLOW_CONTEXT_IMAGE_ECHO", "bool", "0", SERVER,
        "Allow include_reasoning_context_images to return raw base64 frames.",
        "允许 include_reasoning_context_images 返回 Base64 编码的原始图像帧。"),
