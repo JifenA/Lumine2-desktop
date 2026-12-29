@@ -269,6 +269,9 @@ def _resolve_target(runtime, args: dict, target: str, region: str | None):
                     "areas": list(top.get("areas") or []),
                     "point_x": top.get("x"), "point_y": top.get("y"),
                 })
+                if top.get("tran_x") is not None and top.get("tran_y") is not None:
+                    candidate["tran_x"] = top["tran_x"]
+                    candidate["tran_y"] = top["tran_y"]
             return candidate, []
     if not target:
         return None, []

@@ -32,6 +32,39 @@ def ui_dry_run_enabled(environ=None) -> bool:
     return _flag(UI_DRY_RUN_ENV, environ)
 
 
+UI_STOP_ON_INTENT_FAILURE_ENV = "LUMINE_UI_STOP_ON_INTENT_FAILURE"
+UI_INTENT_RETRIES_ENV = "LUMINE_UI_INTENT_RETRIES"
+_INTENT_RETRYABLE_ERRORS = (
+    "ui_state_unknown", "not_in_main", "map_locate_failed",
+    "ui_not_responding", "remote_error",
+)
+
+
+def stop_on_intent_failure(environ=None) -> bool:
+    """Whether a failed instruction-routed skill stops the run instead of
+    handing control to the model's raw mouse/keyboard loop.
+
+    Default on: the free-roam model once offered Statue-of-Seven rewards on
+    its own after a skill failure, which is an irreversible account action.
+    """
+    env = os.environ if environ is None else environ
+    return env.get(UI_STOP_ON_INTENT_FAILURE_ENV, "1").strip().casefold() not in (
+        "0", "false", "off", "no")
+
+
+def intent_retries(environ=None) -> int:
+    """Extra attempts for transient failures of the routed intent skill."""
+    env = os.environ if environ is None else environ
+    try:
+        return max(0, min(3, int(env.get(UI_INTENT_RETRIES_ENV, "1"))))
+    except (TypeError, ValueError):
+        return 1
+
+
+def intent_error_retryable(error) -> bool:
+    return str(error or "") in _INTENT_RETRYABLE_ERRORS
+
+
 _TELEPORT_RE = re.compile(
     r"^(?:请|麻烦|帮我|帮忙|现在|先|直接)*"
     r"(?:传送到|传去|传送至|前往|去)"
@@ -177,6 +210,12 @@ def route_instruction(text: str, *, source: str = "intent"):
     bag_call = _route_bag(raw, source)
     if bag_call is not None:
         return bag_call
+    if "每日委托" in raw and re.search(r"完成|做|清|跑|处理|龙与山", raw):
+        args = {"commission": raw}
+        match = re.search(r"每日委托[“\"「『]?(?P<name>[^”\"」』\s，。、]+)", raw)
+        if match and match.group("name") not in ("完成", "任务", "奖励"):
+            args["commission"] = match.group("name")
+        return SkillCall("daily.assist", args, source)
     match = _TELEPORT_RE.match(raw)
     if match:
         target = _clean_target(match.group("target"))
@@ -209,10 +248,19 @@ UI_TOOL_PROMPT_SECTION = (
     "ui.return_main（关闭菜单/地图/弹窗回到主界面）；"
     "bag.scan（可选参数 page=材料/武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设；客户端自动打开背包、"
     "切页、滚动并识别每格物品与数量，返回汇总）；bag.count（参数 target=物品名；客户端按元数据定位背包页、"
-    "扫描并累加同名格数量）；bag.find（参数 target=物品名，可选 click=true 打开详情）。"
+    "扫描并累加同名格数量）；bag.find（参数 target=物品名，可选 click=true 打开详情）；"
+    "quest.marker（打开地图识别紫色每日委托标记，返回世界坐标与最近传送锚点）；"
+    "nav.walk（参数 x、y=世界坐标；基于小地图定位闭环走向目标）；"
+    "dialog.auto（按 F 交互并自动推进对话，结束回到主界面）；"
+    "daily.assist（一键辅助：回主界面→定位追踪的每日委托→传送到最近锚点→自动走到任务点→自动对话；"
+    "只在用户明确要求完成每日委托时使用）。"
     "背包数量/位置问题必须调用 bag.* 工具，不要凭印象或截图猜测数量。"
     "真正传送属于高影响操作：只有用户明确要求时才调用 map.teleport/map.travel，"
     "并在参数中带 \"confirm\":true（用户启动指令直接路由时不需要）；界面无法识别时不要盲按 ESC 或乱点。"
+    "严禁执行与用户指令无关或不可逆的操作：供奉神像、全部供奉、购买、兑换、分解、合成消耗、"
+    "消耗原石/相遇之缘/摩拉、祈愿等一律不要点；宁可停下并说明，也不要用裸鼠标乱点。"
+    "当 <tool_result> 以 ok=false 结尾时，不要绕过工具用裸鼠标接管，"
+    "可调用 ui.observe 确认界面（等加载结束后再试一次工具）或直接汇报失败原因。"
     "你只需给出目标名称；坐标、点击、翻页、滚动由客户端工具完成，不要在动作块里计算鼠标移动。"
     "每轮最多调用一个工具；工具执行后客户端会返回以 <tool_result> 开头的结果和新截图，"
     "请以 <tool_result> 为准，忽略此前对界面的猜测，再决定继续调用工具或输出动作。"

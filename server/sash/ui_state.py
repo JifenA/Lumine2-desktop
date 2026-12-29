@@ -148,7 +148,17 @@ def observe(frame, pack: ua.AssetPack | None = None, *, engine=None, want=None,
     state = detect_state(frame, pack, extra_roles=extra_roles)
 
     frame_size = [int(frame.shape[1]), int(frame.shape[0])]
-    loading = bool(state["category"] == "unknown" and stability.is_loading_frame(frame))
+    # A blank / flat frame is a loading transition (black fade, white flash,
+    # region load).  Template hits on such frames are noise - a white fade once
+    # matched the close button and made the client "close" a loading screen.
+    loading = bool(stability.is_loading_frame(frame))
+    if loading and state["category"] != "unknown":
+        state["category"] = "unknown"
+        state["hits"] = []
+        state["flags"] = {key: False for key in state["flags"]}
+        state["bag_page"] = None
+        state["bag_page_label"] = None
+    loading = bool(state["category"] == "unknown" and loading)
     response: dict = {
         "frame_size": frame_size,
         "loading": loading,

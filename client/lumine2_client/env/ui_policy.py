@@ -31,7 +31,7 @@ import os
 
 REQUIRE_CONFIRM_ENV = "LUMINE_UI_REQUIRE_CONFIRM"
 _TRUTHY = {"1", "true", "on", "yes"}
-HIGH_IMPACT_TOOLS = ("map.teleport", "map.travel")
+HIGH_IMPACT_TOOLS = ("map.teleport", "map.travel", "daily.assist")
 EXPLICIT_USER_SOURCES = ("intent", "cli")
 CLICK_BBOX_MARGIN = 2.0
 
@@ -52,6 +52,7 @@ class UiPolicy:
     max_drags: int = 48
     max_scrolls: int = 96
     max_moves: int = 80
+    max_turns: int = 240
 
     @classmethod
     def from_env(cls, environ=None) -> "UiPolicy":
@@ -110,6 +111,7 @@ class ActionBudget:
         "drag": "max_drags",
         "scroll": "max_scrolls",
         "move": "max_moves",
+        "turn": "max_turns",
     }
 
     def __init__(self, policy: UiPolicy):

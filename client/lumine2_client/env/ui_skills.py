@@ -31,7 +31,16 @@ CLOSE_TEMPLATE_PREFERENCE = ("page_close_white", "map_close_button", "close_x")
 CANCEL_TEMPLATE_PREFERENCE = ("btn_black_cancel", "btn_white_cancel", "page_close_white")
 GENERIC_TARGET_WORDS = {"传送锚点", "锚点", "七天神像", "神像", "秘境", "征讨领域", "传送点", "传送"}
 TOOL_CATALOG = ("ui.observe", "ui.return_main", "map.teleport", "map.travel", "map.position",
-                "bag.scan", "bag.count", "bag.find")
+                "bag.scan", "bag.count", "bag.find",
+                "quest.marker", "nav.walk", "dialog.auto", "daily.assist")
+# Long-running deterministic helpers get a larger wall-clock deadline than the
+# default 120 s skill timeout (teleport + walking 100 m + dialogue).
+SKILL_TIMEOUT_OVERRIDES = {
+    "quest.marker": 90.0,
+    "nav.walk": 240.0,
+    "dialog.auto": 120.0,
+    "daily.assist": 420.0,
+}
 MAP_VERIFY_RADIUS_DEFAULT = 200.0
 
 
@@ -154,6 +163,8 @@ class UiSkillRuntime:
         self.last_frame_size = (1920, 1080)
         self.actions: list[dict] = []
         self._deadline = None
+        self._held_keys: set[str] = set()
+        self._held_mouse: set[str] = set()
 
     # ── base actions ──────────────────────────────────────────────────────
 
@@ -255,6 +266,81 @@ class UiSkillRuntime:
         record = {"key": key_name, "hold_ms": int(hold_ms)}
         self.actions.append({"type": "press", **record})
         return record
+
+    def _send_key_state(self, key_name: str, pressed: bool):
+        setter = getattr(self.game, "_set_key", None)
+        if callable(setter):
+            result = setter(key_name, pressed)
+        else:
+            from lumine2_client.env import windows_input as inputs
+
+            result = inputs.set_key(key_name, pressed)
+        if result is False:
+            raise SkillError("input_failed", f"按键 {key_name} 注入失败")
+
+    def key_down(self, key: str):
+        """Hold a key (used by navigation); released by ``key_up`` or run() cleanup."""
+        key_name = str(key).lower()
+        self._require_focus()
+        self._check_stop()
+        self._budget.spend("key")
+        if self.dry_run:
+            record = {"dry_run": True, "key": key_name, "state": "down"}
+            self.actions.append({"type": "key_down", **record})
+            return record
+        self._send_key_state(key_name, True)
+        self._held_keys.add(key_name)
+        record = {"key": key_name, "state": "down"}
+        self.actions.append({"type": "key_down", **record})
+        return record
+
+    def key_up(self, key: str):
+        key_name = str(key).lower()
+        if self.dry_run:
+            self._held_keys.discard(key_name)
+            return {"dry_run": True, "key": key_name, "state": "up"}
+        try:
+            self._send_key_state(key_name, False)
+        finally:
+            self._held_keys.discard(key_name)
+        record = {"key": key_name, "state": "up"}
+        self.actions.append({"type": "key_up", **record})
+        return record
+
+    def turn_mouse(self, dx: int, dy: int = 0):
+        """Relative mouse movement (camera turn); uses the dedicated turn budget."""
+        self._require_focus()
+        self._check_stop()
+        value_x, value_y = int(round(float(dx))), int(round(float(dy)))
+        if value_x == 0 and value_y == 0:
+            return {"dx": 0, "dy": 0}
+        self._budget.spend("turn")
+        if self.dry_run:
+            record = {"dry_run": True, "dx": value_x, "dy": value_y}
+            self.actions.append({"type": "turn_mouse", **record})
+            return record
+        turner = getattr(self.game, "ui_turn", None)
+        if callable(turner):
+            result = turner(value_x, value_y)
+        else:
+            from lumine2_client.env import windows_input as inputs
+
+            result = inputs.move_mouse(value_x, value_y)
+        if result is False or result is None:
+            raise SkillError("input_failed", "鼠标转动注入失败")
+        record = {"dx": value_x, "dy": value_y}
+        self.actions.append({"type": "turn_mouse", **record})
+        return record
+
+    def release_held_keys(self):
+        """Best-effort release of every key still held by skills on exit."""
+        for key in list(self._held_keys):
+            try:
+                if not self.dry_run:
+                    self._send_key_state(key, False)
+            except Exception:  # noqa: BLE001
+                pass
+            self._held_keys.discard(key)
 
     def click_point(self, point, frame_size=None, *, bbox=None, reference=None) -> dict:
         self._require_focus()
@@ -578,9 +664,11 @@ class UiSkillRuntime:
             return SkillResult(False, name or "unknown", f"未知工具：{name or '(空)'}",
                                error="unknown_skill", next_hints=list(TOOL_CATALOG))
         self.actions = []
+        self._held_keys.clear()
         self._budget.reset()
         self._call_source = str(call.source or "cli")
-        self._deadline = self._now() + self.skill_timeout
+        override = SKILL_TIMEOUT_OVERRIDES.get(name)
+        self._deadline = self._now() + max(self.skill_timeout, override or 0.0)
         started = self._now()
         try:
             self._check_deadline()
@@ -594,6 +682,8 @@ class UiSkillRuntime:
         except Exception as exc:  # noqa: BLE001 - tool failures must not crash the loop
             result = SkillResult(False, name, f"工具执行异常：{type(exc).__name__}: {exc}",
                                  error="skill_error", next_hints=["ui.observe 查看当前界面后重试"])
+        finally:
+            self.release_held_keys()
         if not isinstance(result, SkillResult):
             result = SkillResult(False, name, "工具返回值异常", error="skill_error")
         result.tool = name
@@ -777,6 +867,28 @@ class UiSkillRuntime:
         from lumine2_client.env.bag_skills import run_bag_skill
 
         return run_bag_skill(self, "bag.find", args)
+
+    # ── quest.marker / nav.walk / dialog.auto / daily.assist ─────────────
+
+    def _skill_quest_marker(self, args: dict) -> SkillResult:
+        from lumine2_client.env.daily_skills import run_daily_skill
+
+        return run_daily_skill(self, "quest.marker", args)
+
+    def _skill_nav_walk(self, args: dict) -> SkillResult:
+        from lumine2_client.env.daily_skills import run_daily_skill
+
+        return run_daily_skill(self, "nav.walk", args)
+
+    def _skill_dialog_auto(self, args: dict) -> SkillResult:
+        from lumine2_client.env.daily_skills import run_daily_skill
+
+        return run_daily_skill(self, "dialog.auto", args)
+
+    def _skill_daily_assist(self, args: dict) -> SkillResult:
+        from lumine2_client.env.daily_skills import run_daily_skill
+
+        return run_daily_skill(self, "daily.assist", args)
 
     # ── map.position / map.travel (stage 3 M0/M1) ────────────────────────
 

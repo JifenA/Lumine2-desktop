@@ -3,6 +3,9 @@
 from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import json
+import os
+from pathlib import Path
 import time
 
 from lumine2_client.step_log import StepLogger
@@ -206,6 +209,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     ui_remote = None
     ui_tools = False
     ui_dry_run = False
+    intent_stop_on_failure = True
+    intent_retry_count = 1
     skill_runtime = None
     ui_route = None
     parse_ui_calls = None
@@ -244,7 +249,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     if ui_remote is not None:
         try:
             from lumine2_client.env.ui_intent import (
-                UI_TOOL_PROMPT_SECTION, route_instruction, ui_dry_run_enabled, ui_tools_enabled,
+                UI_TOOL_PROMPT_SECTION, intent_error_retryable, intent_retries,
+                route_instruction, stop_on_intent_failure, ui_dry_run_enabled, ui_tools_enabled,
             )
             from lumine2_client.env.ui_remote import missing_capabilities
             from lumine2_client.env.ui_skills import UiSkillRuntime, format_tool_message as _tool_message
@@ -268,6 +274,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                             game, ui_remote, dry_run=ui_dry_run,
                             logger=lambda message: print(message, flush=True))
                         ui_route = route_instruction
+                        intent_stop_on_failure = stop_on_intent_failure()
+                        intent_retry_count = intent_retries()
                         parse_ui_calls = _parse_ui_calls
                         format_tool_message = _tool_message
                         system_prompt = system_prompt + UI_TOOL_PROMPT_SECTION
@@ -297,6 +305,37 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     pending_tool_meta = None
     pending_skills = []
     started = time.perf_counter()
+
+    def record_skill_result(call, result):
+        """Append every executed UI skill's full result next to the step log.
+
+        The monitor/analysis then still has the step list (drag points, click
+        point, panel OCR) even when the run stops right after the skill.
+        """
+        try:
+            base = getattr(args, "execution_data_path", None)
+            if not base:
+                return
+            path = Path(str(base) + ".skills.jsonl")
+            record = {
+                "wall_time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "name": call.name, "args": dict(call.args or {}),
+                "source": call.source, "result": result.as_dict(),
+            }
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001 - diagnostics must never break the run
+            pass
+        try:
+            dump_dir = os.environ.get("LUMINE_UI_DUMP_DIR")
+            if dump_dir and not result.ok and skill_runtime is not None:
+                Path(dump_dir).mkdir(parents=True, exist_ok=True)
+                import cv2
+                frame = skill_runtime.capture()
+                if frame is not None:
+                    cv2.imwrite(str(Path(dump_dir) / f"skill_{call.name.replace('.', '_')}_fail.jpg"), frame)
+        except Exception:  # noqa: BLE001
+            pass
 
     def flush_records():
         # Preserve observation order for history/video readers, including an
@@ -409,9 +448,18 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
         # Route an obvious startup menu instruction (e.g. 传送到地中之盐) to a
         # deterministic skill before the first model request; its result is
         # attached to that request as the authoritative <tool_result>.
+        abort_message = None
         initial_call = ui_route(instruction) if (ui_tools and ui_route is not None and instruction) else None
         if initial_call is not None and skill_runtime is not None:
             result = skill_runtime.run(initial_call)
+            for _ in range(intent_retry_count):
+                if result.ok or not intent_error_retryable(result.error):
+                    break
+                print(f"[ui_skill] {initial_call.name} failed ({result.error}): {result.summary}; "
+                      f"retrying in 2s", flush=True)
+                time.sleep(2.0)
+                result = skill_runtime.run(initial_call)
+            record_skill_result(initial_call, result)
             pending_tool_text = format_tool_message(result)
             pending_tool_meta = {"name": initial_call.name, "args": dict(initial_call.args or {}),
                                  "source": "intent", "result": result.as_dict()}
@@ -419,9 +467,20 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             action_interrupted = False
             if skill_runtime.last_frame_id is not None:
                 after_frame_id = skill_runtime.last_frame_id
+            if not result.ok and intent_stop_on_failure:
+                # Do not hand the game to the model's raw mouse/keyboard loop
+                # after an instruction-routed skill failed: on the 00:22 live
+                # run it wandered off and offered Statue-of-Seven rewards on
+                # its own.  Stop with the structured error instead.
+                abort_message = (
+                    f"首轮意图技能 {initial_call.name} 执行失败（{result.error}）: {result.summary}。"
+                    f"已按安全策略停止本轮，不会让模型自由接管；请修复后重试"
+                    f"（设环境变量 LUMINE_UI_STOP_ON_INTENT_FAILURE=0 可关闭该保护）。")
+                print(f"[ui_skill] {abort_message}", flush=True)
 
-        pending, pending_window = submit_observation()
-        while True:
+        if abort_message is None:
+            pending, pending_window = submit_observation()
+        while abort_message is None:
             # Pump foreground transitions even when no batch currently owns the input.
             game.focus_state()
             logger.check()
@@ -567,6 +626,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                     # Both workers are idle: safe to own the input for a skill.
                     call = pending_skills.pop(0)
                     result = skill_runtime.run(call)
+                    record_skill_result(call, result)
                     pending_tool_text = format_tool_message(result)
                     pending_tool_meta = {"name": call.name, "args": dict(call.args or {}),
                                          "source": call.source, "result": result.as_dict()}
@@ -643,6 +703,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                 # Only consecutive inference failures take this backoff path.
                 # A normal late response still hands off immediately.
                 game._wait(min(0.02, retry.remaining()))
+        if abort_message is not None:
+            print(f"[ui_skill] stopped: {abort_message}", flush=True)
+            raise SystemExit(2)
     finally:
         if recovery_record is not None and recovery_record.get("context_recovery_status") in {"pending", "retrying"}:
             recovery_record["context_recovery_status"] = "cancelled"
