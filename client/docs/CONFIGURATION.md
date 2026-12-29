@@ -381,3 +381,12 @@ python -m lumine2_client.env.ui_eval --suite lumine2_client/env/eval_suites/ui_s
 - Metrics: success rate, average simulated duration, per-case action sequence and misoperation count (inputs matching `forbid_actions` / `forbid_clicks`, must be 0).
 
 **Current limits**: `ui_eval` replays deterministic scripted fake environments plus the real skill code (not arbitrary recorded live frame streams yet); budgets are built-in defaults; `loading` only recognises blank/dark/bright frames, so complex cutscenes stay `unknown` and skills stop safely there.
+
+### F.5 Daily commission helper (`daily.assist`, stage-3 M4 preview)
+
+- Skills: `daily.assist` (`commission` = commission name, e.g. `龙与山`; optional `anchor_id`, `max_anchor_tries`, `walk_seconds`, `timeout`, `max_turn_px`, `start_wait_seconds`) plus standalone `quest.marker`, `nav.walk{x,y}`, `dialog.auto`. `ui_intent.route_instruction` routes「完成每日委托XXX」straight to `daily.assist`.
+- Flow: bounded recovery ladder for unknown screens (OCR menu words → ESC; hidden HUD / climbing → X to drop) → `J` journal OCR, select the commission row and click 追踪目标 (or accept 停止追踪) → `quest.marker` (purple commission marker → world coords → nearest anchors) → `map.travel` per anchor (on the 「标记」 player-pin palette: ESC → zoom in one step → re-project & click; otherwise `pin_panel_blocked` and the next anchor is tried) → `nav.walk` (minimap closed loop, online turn-gain learning with sign flip, detour on obstacles) → `dialog.auto`.
+- Safety/budget: `daily.assist` is a high-impact tool (model `<ui_call>` needs `"confirm":true`); budget override click 48 / key 72 / drag 160 / scroll 320 / move 200 / turn 600; skill timeout 420 s; `run.py` stops the run when the first intent skill fails (`LUMINE_UI_STOP_ON_INTENT_FAILURE=0` disables).
+- Diagnostics: client log carries `[daily] {"tag": ...}` JSON lines; `LUMINE_UI_DUMP_DIR` receives `diag_*.jpg` snapshots; failed results include `data.action_trace`.
+- Error codes: `track_failed`, `quest_marker_not_found`, `map_locate_failed`, `pin_panel_blocked`, `panel_missing`, `walk_blocked`, `walk_timeout`, `walk_position_lost`, `talk_not_started`, `ui_state_unknown`, `action_budget_exceeded`, `click_failed`.
+- Notes: player custom pins on an anchor are the most common failure (handled by zoom-retry + anchor fallback); tall terrain (e.g. the giant tree at 悬木人) can still block 2D walking; do not run probes that steal game focus (e.g. `map_probe`) while a client run is in progress.

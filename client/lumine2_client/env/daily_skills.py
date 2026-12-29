@@ -33,7 +33,9 @@ rest of the client.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 
 from lumine2_client.env.ui_skills import SkillError, SkillResult
@@ -80,11 +82,12 @@ def detect_quest_markers(frame) -> list[dict]:
         if pixels.size == 0:
             continue
         # The real commission diamond is a bright saturated violet
-        # (live 1280x720: H~130, S~96, V~207); the blue fog around the arena
-        # and dark map props are darker/greyer and must not be picked up.
+        # (live 1280x720: H~130, S~96, V~207); the blue fog around the arena,
+        # world-quest diamonds and dark map props are dimmer/greyer
+        # (V 166-169, S 71-75 in the 00:51 runs) and must not be picked up.
         v_med = float(np.median(pixels[:, 2]))
         s_med = float(np.median(pixels[:, 1]))
-        if v_med < 165.0 or s_med < 70.0:
+        if v_med < 176.0 or s_med < 80.0:
             continue
         cx, cy = float(centroids[index][0]), float(centroids[index][1])
         found.append({
@@ -272,11 +275,19 @@ class Walker:
         self.max_turn_px = float(max_turn_px)
         self.steps: list[dict] = []
         self.log = log
-        # Heading degrees per mouse dx pixel (negative: dx>0 rotates the camera
-        # clockwise in world coordinates).  Measured on the live build
-        # (~0.105 deg/px); the controller only needs the sign and rough scale
-        # because every turn is capped to <= max_turn_px and re-measured.
-        self.k_deg_per_px = -0.105
+        # Heading degrees per mouse dx pixel.  Live runs 10 & 16 showed a wrong
+        # sign made the closed loop diverge (error 3° -> 180° while turning at
+        # the clamp); the controller now learns the gain from the actual
+        # displacement after every turn and flips the sign when it contradicts
+        # what was applied.
+        self.k_deg_per_px = 0.105
+        self._pending_turn = None   # (dx applied, forward unit vector before the turn)
+        self._gain_updates = 0
+        self.last_forward = None
+        self.detour = None          # {"dir": (ux, uy), "until": monotonic}
+        self._detour_sign = 1
+        self._detour_round = 0
+        self.max_detours = 8
         self.stuck = 0
         self.jumps = 0
 
@@ -336,10 +347,32 @@ class Walker:
                 now = rt._now()
                 if moved >= 1.0:
                     forward = _unit(*delta)
+                    self.last_forward = forward
+                    # learn the real turn gain/sign from what the last turn did
+                    if self._pending_turn is not None:
+                        last_dx, f_before = self._pending_turn
+                        self._pending_turn = None
+                        if abs(last_dx) >= 40 and moved >= 1.5:
+                            obs_rot = math.degrees(math.atan2(
+                                f_before[0] * forward[1] - f_before[1] * forward[0],
+                                f_before[0] * forward[0] + f_before[1] * forward[1]))
+                            k_obs = obs_rot / last_dx
+                            if 0.02 <= abs(k_obs) <= 0.45:
+                                if k_obs * self.k_deg_per_px < 0:
+                                    self.k_deg_per_px = k_obs
+                                    self._note({"gain_flip": round(k_obs, 4)})
+                                elif self._gain_updates < 4:
+                                    self.k_deg_per_px = 0.6 * self.k_deg_per_px + 0.4 * k_obs
+                                    self._gain_updates += 1
                     if self.stuck:
                         self._note({"freed_after": self.stuck})
                     self.stuck = 0
-                    tx_dir = self._target_dir(new_pos)
+                    if self.detour is not None and rt._now() >= self.detour["until"]:
+                        self._note({"detour_done": True,
+                                    "position": [round(new_pos["x"], 1), round(new_pos["y"], 1)],
+                                    "distance": round(self._dist(new_pos), 1)})
+                        self.detour = None
+                    tx_dir = _unit(*self.detour["dir"]) if self.detour is not None else self._target_dir(new_pos)
                     err = math.degrees(math.atan2(forward[0] * tx_dir[1] - forward[1] * tx_dir[0],
                                                   forward[0] * tx_dir[0] + forward[1] * tx_dir[1]))
                     dx = 0
@@ -347,6 +380,7 @@ class Walker:
                         dx = err / self.k_deg_per_px
                         dx = max(-self.max_turn_px, min(self.max_turn_px, dx))
                         rt.turn_mouse(int(round(dx)), 0)
+                        self._pending_turn = (dx, forward)
                         # Let the camera finish easing before the next movement
                         # probe; otherwise the measured direction lags one cycle.
                         rt.wait(0.25)
@@ -365,23 +399,34 @@ class Walker:
                     rt.key_up("space")
                     self.jumps += 1
                     self._note({"blocked": 1, "action": "jump"})
-                elif self.stuck in (2, 4):
-                    # sidestep briefly, alternating sides
-                    side = "d" if self.stuck == 2 else "a"
-                    rt.key_up("w")
-                    held_w = False
-                    rt.key_down(side)
-                    rt.wait(0.45)
-                    rt.key_up(side)
-                    rt.key_down("w")
-                    held_w = True
-                    self._note({"blocked": self.stuck, "action": f"sidestep:{side}"})
-                elif self.stuck == 6:
-                    # turn around and try another approach angle
-                    rt.turn_mouse(self.max_turn_px, 0)
-                    rt.wait(0.3)
-                    self._note({"blocked": self.stuck, "action": "turn_around"})
-                elif self.stuck >= 10:
+                elif self.stuck == 2 and self._detour_round < self.max_detours:
+                    # Wall / cliff in the way: walk around it instead of jumping
+                    # in place.  Aim ~65 deg off the direct line (alternating
+                    # sides), turn towards that direction and keep W held; the
+                    # normal steering loop takes over once we are moving again.
+                    base = self._target_dir(pos)
+                    sign = self._detour_sign
+                    self._detour_sign = -self._detour_sign
+                    ang = math.radians(65.0 * sign)
+                    dirx = base[0] * math.cos(ang) - base[1] * math.sin(ang)
+                    diry = base[0] * math.sin(ang) + base[1] * math.cos(ang)
+                    seconds = 2.8 + 0.9 * self._detour_round
+                    self._detour_round += 1
+                    self.detour = {"dir": _unit(dirx, diry), "until": rt._now() + seconds}
+                    if self.last_forward is not None:
+                        ddir = self.detour["dir"]
+                        terr = math.degrees(math.atan2(
+                            self.last_forward[0] * ddir[1] - self.last_forward[1] * ddir[0],
+                            self.last_forward[0] * ddir[0] + self.last_forward[1] * ddir[1]))
+                        tdx = max(-self.max_turn_px, min(self.max_turn_px, terr / self.k_deg_per_px))
+                        rt.turn_mouse(int(round(tdx)), 0)
+                        self._pending_turn = (tdx, self.last_forward)
+                        rt.wait(0.25)
+                    self._note({"blocked": 2, "action": "detour", "sign": sign,
+                                "seconds": round(seconds, 1),
+                                "dir": [round(self.detour["dir"][0], 2), round(self.detour["dir"][1], 2)],
+                                "distance": round(self._dist(pos), 1)})
+                elif self.stuck >= 10 or (self._detour_round >= self.max_detours and self.stuck >= 4):
                     return {"ok": False, "error": "walk_blocked", "steps": self.steps,
                             "position": [round(pos["x"], 1), round(pos["y"], 1)],
                             "distance": round(self._dist(pos), 1),
@@ -438,6 +483,124 @@ def _skill_nav_walk(runtime, args: dict) -> SkillResult:
 def CATEGORY_LABEL(category: str) -> str:
     from lumine2_client.env.ui_skills import CATEGORY_LABELS
     return CATEGORY_LABELS.get(category, category)
+
+
+_MENU_WORDS = ("角色", "背包", "任务", "地图", "活动", "设置", "商城", "祈愿", "纪行", "好友",
+               "拍照", "邮件", "时间", "图鉴", "成就", "队伍", "冒险之证", "多人游戏", "退出")
+
+
+def _screen_kind_unknown(runtime, frame, obs) -> str:
+    """Classify an unclassified (unknown) screen by OCR text.
+
+    ``"menu"``   - lots of UI words (the Paimon menu/profile page has no
+                   template; ESC closes it).
+    ``"hidden"`` - only the UID line (HUD hidden: climbing a cliff, cinematic
+                   camera...).  ESC would only open the menu on top, so the
+                   recovery drops off the wall with X instead.
+    ``"unknown"`` - OCR failed or unexpected content.
+    """
+    try:
+        probe = runtime.observe(frame, want=("state", "texts"))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    texts = [str(t.get("text") or "") for t in (probe.get("texts") or []) if isinstance(t, dict)]
+    joined = "".join(_norm_text(t) for t in texts)
+    if any(w in joined for w in _MENU_WORDS):
+        return "menu"
+    rest = [t for t in texts if "uid" not in _norm_text(t)]
+    # A climbing / HUD-hidden frame can OCR a stray single glyph (live run_18:
+    # "S" + the UID); treat anything without a real word as hidden HUD.
+    meaningful = [t for t in rest if len(_norm_text(t)) >= 2]
+    if not meaningful:
+        return "hidden"
+    return "unknown"
+
+
+def _recover_to_main(runtime, frame, obs, steps: list[dict], *, max_steps: int = 5):
+    """Bounded ladder back to the main HUD.  Never clicks, never confirms.
+
+    * stable unknown screen: OCR decides - menu words (Paimon profile page)
+      -> ESC; no readable UI text -> HUD hidden (climbing a cliff) -> X
+      (let go of the wall and drop to the ground).
+    * known overlay (menu / bag / map / domain) -> ESC (cancel/close).
+    * talk -> Space (advance).
+    * loading frame -> wait a moment.
+
+    Returns ``(frame, obs, category)``.
+    """
+    category = runtime._category(obs)
+    for _ in range(max_steps):
+        if category == "main":
+            break
+        loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+        if loading:
+            runtime.wait(0.6)
+            frame = runtime.capture()
+            obs = runtime._observe_state(frame)
+            category = runtime._category(obs)
+            continue
+        if category == "unknown":
+            kind = _screen_kind_unknown(runtime, frame, obs)
+            key = "x" if kind == "hidden" else "esc"
+            reason = f"unknown_{kind}"
+        elif category == "talk":
+            key, reason = "space", "talk"
+        else:
+            key, reason = "esc", category
+        steps.append({"action": f"key:{key}", "reason": reason})
+        _dbg(runtime, "recover", obs, frame, snap=(key == "x" or category == "unknown"),
+             key=key, reason=reason)
+        runtime.press(key)
+        runtime.wait(1.3 if key == "x" else 0.6)
+        frame = runtime.wait_stable(timeout=0.6, interval=0.15)
+        obs = runtime._observe_state(frame)
+        category = runtime._category(obs)
+    return frame, obs, category
+
+
+# backward-compatible alias used by older tests
+_recover_unknown = _recover_to_main
+
+
+def _snap(runtime, tag: str, frame, *, max_keep: int = 6):
+    """Save a diagnostic frame under LUMINE_UI_DUMP_DIR (no-op when unset)."""
+    root = os.environ.get("LUMINE_UI_DUMP_DIR")
+    if not root or frame is None:
+        return None
+    try:
+        import cv2
+        os.makedirs(root, exist_ok=True)
+        existing = [f for f in os.listdir(root) if f.startswith(f"diag_{tag}_")]
+        path = os.path.join(root, f"diag_{tag}_{len(existing) + 1}.jpg")
+        if len(existing) >= max_keep:
+            return None
+        cv2.imwrite(path, frame)
+        return path
+    except Exception:  # noqa: BLE001 - diagnostics must never break a skill
+        return None
+
+
+def _dbg(runtime, tag: str, obs=None, frame=None, *, snap: bool = False, **extra) -> dict:
+    """Emit one diagnostic line to the client log (and optionally dump a frame)."""
+    info: dict = {"tag": tag}
+    if isinstance(obs, dict):
+        ui = obs.get("ui") or {}
+        flags = sorted(k for k, v in (ui.get("flags") or {}).items() if v)
+        hits = [f"{h.get('key')}:{round(float(h.get('score') or 0), 2)}"
+                for h in (obs.get("templates") or []) if isinstance(h, dict)][:4]
+        info.update(category=ui.get("category") or "unknown",
+                    loading=bool(obs.get("loading") or (ui.get("flags") or {}).get("loading")),
+                    flags=flags, hits=hits)
+    info.update(extra)
+    if snap and frame is not None:
+        saved = _snap(runtime, tag, frame)
+        if saved:
+            info["snap"] = os.path.basename(saved)
+    try:
+        runtime.logger("[daily] " + json.dumps(info, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    return info
 
 
 # ── dialog.auto ─────────────────────────────────────────────────────────────
@@ -507,6 +670,122 @@ def _skill_dialog_auto(runtime, args: dict) -> SkillResult:
 
 # ── daily.assist ────────────────────────────────────────────────────────────
 
+def _norm_text(text) -> str:
+    return "".join(ch for ch in str(text or "").lower()
+                   if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+
+def _track_commission(runtime, commission: str, steps: list[dict]) -> tuple[bool, str]:
+    """Open the quest journal (J), pick the commission row and click 追踪目标.
+
+    The live 00:30 run showed why this is needed: a world quest
+    (冒险试炼·全域镇卫) can take over the tracker when the player is near the
+    Stadium, so the purple map marker no longer points at the commission.
+    """
+    name = _norm_text(commission)
+    if not name:
+        return True, "没有指定委托名，跳过追踪"
+    def _journal_texts(payload):
+        return [t for t in (payload.get("texts") or [])
+                if isinstance(t, dict) and t.get("bbox")]
+
+    opened = False
+    frame = obs = None
+    for attempt in range(2):
+        runtime.press("j")
+        deadline = runtime._now() + 5.0
+        while runtime._now() < deadline:
+            runtime.wait(0.45)
+            frame = runtime.capture()
+            obs = runtime._observe_state(frame)
+            if runtime._category(obs) == "menu":
+                opened = True
+                break
+        _dbg(runtime, "track_journal", obs, frame, attempt=attempt + 1, opened=opened)
+        if opened:
+            break
+        # The journal never came up: e.g. the character is hanging on a cliff
+        # with the HUD hidden and J is ignored (live runs 17-21).  Walk the
+        # ladder back to the main HUD (X lets go of the wall) and press J once
+        # more instead of giving up or blind-pressing ESC.
+        frame, state_obs, cat_after = _recover_to_main(runtime, frame, obs, steps, max_steps=5)
+        _dbg(runtime, "track_after_recover", state_obs, frame, category_after=cat_after)
+        if cat_after != "main":
+            break
+    if not opened:
+        return False, (f"任务界面（J）没有打开（当前：{CATEGORY_LABEL(runtime._category(obs))}，"
+                       f"已尝试恢复到主界面）")
+    frame = runtime.wait_stable(timeout=0.6, interval=0.15)
+    obs = runtime.observe(frame, want=("state", "texts"))
+    texts = _journal_texts(obs)
+    fw, fh = runtime._frame_size(frame, obs)
+    _dbg(runtime, "track_journal_texts", obs, frame, n=len(texts),
+         texts=[str(t.get("text")) for t in texts[:10]])
+    if not texts:
+        runtime.wait(0.6)
+        frame = runtime.wait_stable(timeout=0.8, interval=0.15)
+        obs = runtime.observe(frame, want=("state", "texts"))
+        texts = _journal_texts(obs)
+        fw, fh = runtime._frame_size(frame, obs)
+        _dbg(runtime, "track_journal_reocr", obs, frame, n=len(texts))
+
+    def find(pred):
+        for t in texts:
+            b = t["bbox"]
+            cx = (float(b[0]) + float(b[2])) / 2.0
+            cy = (float(b[1]) + float(b[3])) / 2.0
+            if pred(t, cx, cy):
+                return t, [cx, cy]
+        return None, None
+
+    # left column of the journal = quest list (the right pane repeats the title)
+    row, row_pt = find(lambda t, cx, cy: name in _norm_text(t.get("text")) and cx < fw * 0.4)
+    if row is None:
+        _dbg(runtime, "track_row_missing", obs, frame, snap=True,
+             texts=[str(t.get("text")) for t in texts[:16]], wanted=commission)
+        runtime.press("esc")
+        runtime.wait(0.5)
+        labels = "、".join(str(t.get("text")) for t in texts[:8])
+        return False, f"任务界面里没有找到委托「{commission}」（OCR：{labels or '无'}）"
+    steps.append({"action": "quest_row", "text": row.get("text"),
+                  "point": [round(row_pt[0]), round(row_pt[1])]})
+    runtime.click_point(row_pt, frame_size=(fw, fh), bbox=row.get("bbox"), reference=frame)
+    runtime.wait(0.6)
+
+    frame = runtime.wait_stable(timeout=0.6, interval=0.15)
+    obs = runtime.observe(frame, want=("state", "texts"))
+    texts = [t for t in (obs.get("texts") or []) if isinstance(t, dict) and t.get("bbox")]
+    fw, fh = runtime._frame_size(frame, obs)
+    btn, btn_pt = find(lambda t, cx, cy: "追踪" in _norm_text(t.get("text"))
+                       and cy > fh * 0.65 and cx > fw * 0.55)
+    if btn is None:
+        _dbg(runtime, "track_button_missing", obs, frame, snap=True,
+             texts=[str(t.get("text")) for t in texts[:16]])
+        runtime.press("esc")
+        runtime.wait(0.5)
+        return False, "任务界面里没有找到「追踪目标」按钮"
+    label = _norm_text(btn.get("text"))
+    if "取消" in label or "停止" in label or "追踪中" in label:
+        # Already the tracked quest: the button offers to cancel tracking.
+        steps.append({"action": "track_already", "text": btn.get("text"),
+                      "point": [round(btn_pt[0]), round(btn_pt[1])]})
+    else:
+        steps.append({"action": "track_click", "text": btn.get("text"),
+                      "point": [round(btn_pt[0]), round(btn_pt[1])]})
+        runtime.click_point(btn_pt, frame_size=(fw, fh), bbox=btn.get("bbox"), reference=frame)
+        runtime.wait(0.8)
+
+    # Clicking 追踪目标 usually closes the journal; otherwise back out through
+    # the recovery ladder (journal -> world -> maybe drop off a cliff -> main).
+    frame = runtime.wait_stable(timeout=0.7, interval=0.15)
+    obs = runtime._observe_state(frame)
+    frame, obs, category_after = _recover_to_main(runtime, frame, obs, steps, max_steps=5)
+    _dbg(runtime, "track_back_to_main", obs, frame, category_after=category_after)
+    if category_after != "main":
+        return False, f"点击追踪后未能回到主界面（当前：{CATEGORY_LABEL(category_after)}）"
+    return True, f"已在任务界面选中「{commission}」并点击「追踪目标」"
+
+
 def _skill_daily_assist(runtime, args: dict) -> SkillResult:
     tool = "daily.assist"
     _require_caps(runtime, ("map.position", "map.points", "map.plan_route"))
@@ -523,42 +802,45 @@ def _skill_daily_assist(runtime, args: dict) -> SkillResult:
     obs = runtime._observe_state(frame)
     category = runtime._category(obs)
     loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+    _dbg(runtime, "start", obs, frame)
     waited = 0.0
+    polls = 0
+    snaps = 0
     while (category == "unknown" or loading) and runtime._now() < wait_deadline:
         if category == "unknown" and not loading and waited >= 2.0:
-            # stuck on a stable, non-loading but unrecognised overlay
+            # a stable, non-loading but unrecognised overlay: stop waiting and
+            # try to back out of it below instead of spinning until deadline
             break
         runtime.wait(0.6)
         waited += 0.6
+        polls += 1
         frame = runtime.capture()
         obs = runtime._observe_state(frame)
         category = runtime._category(obs)
         loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+        if (category == "unknown" or loading) and polls in (1, 3, 7, 15, 30) and snaps < 5:
+            snaps += 1
+            _dbg(runtime, f"wait{polls}", obs, frame, snap=True, waited=round(waited, 1))
     if waited:
         steps.append({"action": "wait_ui", "seconds": round(waited, 1), "category": category})
+        _dbg(runtime, "wait_done", obs, frame, snap=(category == "unknown" or loading),
+             waited=round(waited, 1))
     # 0b) A stable unknown overlay that is NOT a loading frame is usually an
-    # unrecognised menu (e.g. the Paimon profile menu has no template).  ESC
-    # only closes/cancels menus and never confirms a purchase or offering, so
-    # back out with a bounded number of presses instead of waiting forever.
+    # unrecognised menu (the Paimon profile page has no template) or a screen
+    # with the HUD hidden (climbing a cliff).  OCR decides: menu words -> ESC;
+    # only the UID -> X (drop from the wall).  Bounded ladder, never a click.
+    esc_budget = 3
     if category == "unknown" and not loading:
-        for _ in range(3):
-            steps.append({"action": "escape_unknown"})
-            runtime.press("esc")
-            runtime.wait(0.6)
-            frame = runtime.wait_stable(timeout=0.6, interval=0.15)
-            obs = runtime._observe_state(frame)
-            category = runtime._category(obs)
-            loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
-            if category != "unknown" or loading:
-                break
+        frame, obs, category = _recover_to_main(runtime, frame, obs, steps, max_steps=5)
+        _dbg(runtime, "after_escape", obs)
+        loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+        if category == "unknown":
             while loading and runtime._now() < wait_deadline:
                 runtime.wait(0.6)
                 frame = runtime.capture()
                 obs = runtime._observe_state(frame)
                 category = runtime._category(obs)
                 loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
-            if category != "unknown":
-                break
     if category == "talk":
         finished = _skill_dialog_auto(runtime, {"max_seconds": 25.0})
         steps.append({"action": "dialog.auto", "phase": "start", "ok": finished.ok,
@@ -573,37 +855,75 @@ def _skill_daily_assist(runtime, args: dict) -> SkillResult:
     while category != "main" and runtime._now() < wait_deadline:
         attempts += 1
         steps.append({"action": "return_main", "attempt": attempts, "from": category})
+        _dbg(runtime, "return_main", obs, note=f"attempt={attempts}")
         back = runtime._skill_ui_return_main({})
         steps.extend(back.data.get("steps", []) if isinstance(back.data, dict) else [])
         frame = runtime.wait_stable(timeout=0.6, interval=0.15)
         obs = runtime._observe_state(frame)
         category = runtime._category(obs)
         loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+        _dbg(runtime, "after_return", obs, frame, snap=(category == "unknown"),
+             back_error=back.error, back_ok=bool(back.ok))
         if category == "main":
             break
         if back.error == "ui_state_unknown" or category == "unknown" or loading or back.ok:
-            # loading / transient overlay: let it settle before retrying
+            # loading / transient overlay / unrecognised screen: let it settle.
+            # If a stable unknown screen stays up, back out with ESC (never
+            # confirms anything) instead of spinning until the deadline.
+            settle_from = runtime._now()
             while (category == "unknown" or loading) and runtime._now() < wait_deadline:
                 runtime.wait(0.6)
                 frame = runtime.capture()
                 obs = runtime._observe_state(frame)
                 category = runtime._category(obs)
                 loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+                if category == "main" or (category != "unknown" and not loading):
+                    _dbg(runtime, "settled", obs)
+                    break
+                if (category == "unknown" and not loading
+                        and runtime._now() - settle_from >= 2.0 and esc_budget > 0):
+                    esc_budget -= 1
+                    frame, obs, category = _recover_to_main(runtime, frame, obs, steps, max_steps=2)
+                    loading = bool(obs.get("loading") or runtime._flags(obs).get("loading"))
+                    settle_from = runtime._now()
             if category == "main":
+                break
+            if category == "unknown" and esc_budget <= 0:
                 break
             continue
         return SkillResult(False, tool, f"无法回到主界面：{back.summary}", error=back.error,
                            data={"steps": steps}, next_hints=back.next_hints)
     if category != "main":
+        _dbg(runtime, "give_up", obs, frame, snap=True, attempts=attempts, esc_left=esc_budget)
         return SkillResult(False, tool,
                            f"无法回到主界面：等待/关闭界面超时（当前：{CATEGORY_LABEL(category)}）",
                            error="ui_state_unknown" if category == "unknown" else "not_in_main",
                            data={"steps": steps, "category": category},
                            next_hints=["确认客户端已连接游戏且画面不是加载/过场状态后重试"])
 
+    # 1b) make the requested daily commission the tracked quest; otherwise a
+    # nearby world quest steals the tracker and the purple map marker.
+    if bool(args.get("track", True)) and args.get("commission") and category == "main":
+        tracked_ok, track_note = _track_commission(runtime, str(args.get("commission")), steps)
+        steps.append({"action": "track_commission", "ok": tracked_ok, "summary": track_note})
+        if not tracked_ok:
+            return SkillResult(False, tool, f"追踪每日委托失败：{track_note}", error="track_failed",
+                               data={"steps": steps},
+                               next_hints=["确认任务界面（J）中该委托仍在列表中，或手动追踪后重试"])
+        frame = runtime.wait_stable(timeout=0.6, interval=0.15)
+        obs = runtime._observe_state(frame)
+        if runtime._category(obs) != "main":
+            back = runtime._skill_ui_return_main({})
+            steps.extend(back.data.get("steps", []) if isinstance(back.data, dict) else [])
+            if not back.ok:
+                return SkillResult(False, tool, f"追踪后无法回到主界面：{back.summary}",
+                                   error=back.error, data={"steps": steps})
+
     # 2) open the map, detect the tracked commission marker
     marker_result = _skill_quest_marker(runtime, args)
     steps.append({"action": "quest.marker", "ok": marker_result.ok, "summary": marker_result.summary})
+    _dbg(runtime, "quest_marker", ok=bool(marker_result.ok), error=marker_result.error,
+         summary=str(marker_result.summary)[:140])
     if not marker_result.ok:
         return SkillResult(False, tool, marker_result.summary, error=marker_result.error,
                            data={"steps": steps, **(marker_result.data or {})},
@@ -615,38 +935,75 @@ def _skill_daily_assist(runtime, args: dict) -> SkillResult:
     if not target:
         return SkillResult(False, tool, "未得到委托目标坐标", error="quest_marker_not_found",
                            data={"steps": steps})
-    anchor = None
     want_id = args.get("anchor_id")
+    candidates: list[dict] = []
     if want_id is not None:
-        anchor = next((a for a in anchors if str(a.get("id")) == str(want_id)), None)
-        if anchor is None:
+        hit = next((a for a in anchors if str(a.get("id")) == str(want_id)), None)
+        if hit is None:
             more = _call_points(runtime, near=[target["x"], target["y"]], radius=600, limit=12)
-            anchor = next((a for a in more if str(a.get("id")) == str(want_id)), None)
-    if anchor is None:
-        anchor = anchors[0] if anchors else None
-    if anchor is None:
+            hit = next((a for a in more if str(a.get("id")) == str(want_id)), None)
+        if hit is not None:
+            candidates.append(hit)
+    else:
+        candidates = list(anchors)
+    if not candidates:
         return SkillResult(False, tool, "委托标记附近没有可用传送锚点", error="no_anchor_near_quest",
                            data={"steps": steps, "target": target})
 
-    # 3) teleport to the chosen anchor via the existing map.travel skill
-    travel_args = {
-        "target": str(anchor.get("name") or "传送锚点"),
-        "x": float(anchor["x"]),
-        "y": float(anchor["y"]),
-        "confirm": True,
-    }
-    if args.get("travel_max_drags"):
-        travel_args["max_drags"] = int(args["travel_max_drags"])
+    # 3) teleport via the existing map.travel skill.  If clicking the nearest
+    # anchor does not open the waypoint panel (e.g. a custom pin / another icon
+    # overlaps it), fall back to the next-nearest anchor.
     from lumine2_client.env.map_skills import run_map_skill
 
-    travel = run_map_skill(runtime, "map.travel", travel_args)
-    steps.append({"action": "map.travel", "ok": travel.ok, "summary": travel.summary,
-                  "error": travel.error, "anchor": anchor})
-    if not travel.ok:
-        return SkillResult(False, tool, f"传送到最近锚点失败：{travel.summary}", error=travel.error,
-                           data={"steps": steps, "target": target, "anchor": anchor,
-                                 "travel": travel.as_dict()},
-                           next_hints=travel.next_hints)
+    anchor = None
+    travel = None
+    tried: list[dict] = []
+    max_tries = max(1, int(args.get("max_anchor_tries", 3)))
+    for cand in candidates[:max_tries]:
+        travel_args = {
+            "target": str(cand.get("name") or "传送锚点"),
+            "x": float(cand["x"]),
+            "y": float(cand["y"]),
+            "confirm": True,
+        }
+        if args.get("travel_max_drags"):
+            travel_args["max_drags"] = int(args["travel_max_drags"])
+        travel = run_map_skill(runtime, "map.travel", travel_args)
+        tried.append({"anchor": cand, "ok": travel.ok, "error": travel.error,
+                      "summary": travel.summary})
+        steps.append({"action": "map.travel", "ok": travel.ok, "summary": travel.summary,
+                      "error": travel.error, "anchor": cand})
+        _dbg(runtime, "travel", anchor_id=cand.get("id"), areas=cand.get("areas"),
+             ok=bool(travel.ok), error=travel.error)
+        if travel.ok:
+            anchor = cand
+            break
+        if travel.error not in ("panel_missing", "panel_mismatch", "target_not_clickable",
+                                "confirm_button_missing", "pin_panel_blocked", "map_lost"):
+            break
+        # a failed attempt may leave an overlay open (marker palette, unknown
+        # panel) - put the UI back to a clean map/main screen before the next
+        # anchor; map.travel only knows how to open the map from main/big_map.
+        state_obs = runtime._observe_state(runtime.capture())
+        state_cat = runtime._category(state_obs)
+        if state_cat not in ("main", "big_map"):
+            back = runtime._skill_ui_return_main({})
+            steps.append({"action": "recover_before_retry", "from": state_cat,
+                          "ok": back.ok, "summary": back.summary})
+            if not back.ok:
+                runtime.wait(1.0)
+                retry_obs = runtime._observe_state(runtime.capture())
+                if runtime._category(retry_obs) not in ("main", "big_map"):
+                    break
+    if anchor is None:
+        msg = f"传送到最近锚点失败：{travel.summary if travel else '无可用锚点'}"
+        if len(tried) > 1:
+            msg += f"（已尝试 {len(tried)} 个锚点）"
+        return SkillResult(False, tool, msg,
+                           error=(travel.error if travel else "no_anchor_near_quest"),
+                           data={"steps": steps, "target": target, "anchors_tried": tried,
+                                 "travel": travel.as_dict() if travel else None},
+                           next_hints=(travel.next_hints if travel else None))
 
     # 4) walk to the quest world coordinate with minimap-SIFT feedback
     walk_result = None

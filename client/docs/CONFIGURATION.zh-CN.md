@@ -386,3 +386,12 @@ python -m lumine2_client.env.ui_eval --suite lumine2_client/env/eval_suites/ui_s
 - 指标：成功率、平均耗时（模拟时钟，确定性）、逐用例动作序列与误操作数（命中 `forbid_actions` / `forbid_clicks` 的输入次数须为 0）。
 
 **当前限制**：`ui_eval` 为脚本化假环境 + 真实技能代码的离线回放，不直接重放任意录制的真实帧序列；动作预算为内置默认值；`loading` 仅识别空白/纯色帧，复杂过场动画仍会落入 `unknown`（此时技能按安全规则停止，不误操作）。
+
+### F.5 阶段三 M4 先行：每日委托辅助技能（`daily.assist`）
+
+- 技能与路由：`daily.assist`（参数 `commission`=委托名，如 `龙与山`；可用 `anchor_id` 指定锚点、`max_anchor_tries` 换锚点次数、`walk_seconds`/`timeout` 行走时长、`max_turn_px` 每步转向上限、`start_wait_seconds` 起始等待）以及可单独调用的 `quest.marker`、`nav.walk{x,y}`、`dialog.auto`。`ui_intent.route_instruction` 把「完成每日委托XXX」「做每日委托XXX」直接路由到 `daily.assist`。
+- 流程：未知界面恢复阶梯（`_recover_to_main`：OCR 菜单词→ESC；HUD 隐藏（崖壁攀爬）→X 松手；已知浮层→ESC）→ J 任务界面 OCR 选行并「追踪目标」→ `quest.marker` 紫色标记→世界坐标→最近锚点 → `map.travel`（点中「标记」面板时 ESC→放大一级→重投影点击；仍被遮挡则 `pin_panel_blocked` 并换下一锚点）→ `nav.walk`（小地图闭环，转向增益在线学习，受阻绕行）→ `dialog.auto`（F+空格+选项）。
+- 安全：`daily.assist` 属高影响确认工具（模型 `<ui_call>` 需 `"confirm":true`）；预算放宽为 点击 48 / 按键 72 / 拖拽 160 / 滚动 320 / 移动 200 / 转向 600；技能超时 420s；`run.py` 首轮意图技能失败即停（`LUMINE_UI_STOP_ON_INTENT_FAILURE=0` 可关）。
+- 诊断：客户端日志出现 `[daily] {"tag": ...}` 结构化行；`LUMINE_UI_DUMP_DIR` 存在时保存 `diag_*.jpg` 现场帧（未知界面、标记面板、任务界面 OCR 失败等）；失败结果 `data.action_trace` 含动作计数与最近动作。
+- 常见错误码：`track_failed`（任务界面没打开/找不到委托名/找不到追踪按钮）、`quest_marker_not_found`、`map_locate_failed`、`pin_panel_blocked`（锚点被自定义标点遮挡，已清理并尝试下一个）、`panel_missing`、`walk_blocked`（多次绕行仍无法移动）、`walk_timeout`、`walk_position_lost`、`talk_not_started`、`ui_state_unknown`、`action_budget_exceeded`、`click_failed`。
+- 实测备注：目标锚点附近若有玩家自定义标点会弹出「标记」面板，这是最常见失败源，现由放大重试 + 换锚点覆盖；悬木人巨树等高差地形会让二维行走受阻，需要换锚点或人工；运行期间不要并行启动 `map_probe` 等会抢游戏焦点的程序（客户端会暂停输入）。

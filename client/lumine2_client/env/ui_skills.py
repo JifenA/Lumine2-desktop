@@ -41,6 +41,12 @@ SKILL_TIMEOUT_OVERRIDES = {
     "dialog.auto": 120.0,
     "daily.assist": 420.0,
 }
+# Orchestrator skills drive several sub-skills (track -> teleport -> retry
+# anchors -> walk -> talk); the default per-skill action caps are sized for a
+# single atomic flow, so give daily.assist a larger (still bounded) budget.
+SKILL_BUDGET_OVERRIDES = {
+    "daily.assist": {"click": 48, "key": 72, "drag": 160, "scroll": 320, "move": 200, "turn": 600},
+}
 MAP_VERIFY_RADIUS_DEFAULT = 200.0
 
 
@@ -225,6 +231,7 @@ class UiSkillRuntime:
         deadline = self._now() + max(0.0, float(seconds))
         while True:
             self._check_stop()
+            self._check_deadline()
             remaining = deadline - self._now()
             if remaining <= 0:
                 break
@@ -331,6 +338,16 @@ class UiSkillRuntime:
         record = {"dx": value_x, "dy": value_y}
         self.actions.append({"type": "turn_mouse", **record})
         return record
+
+    def _action_trace(self, limit: int = 40) -> dict:
+        """Compact action log attached to failures for post-mortem debugging."""
+        counts: dict[str, int] = {}
+        for item in self.actions:
+            kind = str(item.get("type") or "?")
+            counts[kind] = counts.get(kind, 0) + 1
+        keep = ("type", "key", "frame_point", "notches", "dx", "dy", "state", "reason", "skipped")
+        tail = [{k: v for k, v in item.items() if k in keep} for item in self.actions[-limit:]]
+        return {"counts": counts, "tail": tail}
 
     def release_held_keys(self):
         """Best-effort release of every key still held by skills on exit."""
@@ -665,7 +682,7 @@ class UiSkillRuntime:
                                error="unknown_skill", next_hints=list(TOOL_CATALOG))
         self.actions = []
         self._held_keys.clear()
-        self._budget.reset()
+        self._budget.reset(SKILL_BUDGET_OVERRIDES.get(name))
         self._call_source = str(call.source or "cli")
         override = SKILL_TIMEOUT_OVERRIDES.get(name)
         self._deadline = self._now() + max(self.skill_timeout, override or 0.0)
@@ -676,12 +693,14 @@ class UiSkillRuntime:
             result = handler(args)
         except SkillError as exc:
             result = SkillResult(False, name, exc.message, error=exc.code,
-                                 next_hints=list(exc.hints))
+                                 next_hints=list(exc.hints),
+                                 data={"aborted": True, "action_trace": self._action_trace()})
         except KeyboardInterrupt:
             raise
         except Exception as exc:  # noqa: BLE001 - tool failures must not crash the loop
             result = SkillResult(False, name, f"工具执行异常：{type(exc).__name__}: {exc}",
-                                 error="skill_error", next_hints=["ui.observe 查看当前界面后重试"])
+                                 error="skill_error", next_hints=["ui.observe 查看当前界面后重试"],
+                                 data={"aborted": True, "action_trace": self._action_trace()})
         finally:
             self.release_held_keys()
         if not isinstance(result, SkillResult):

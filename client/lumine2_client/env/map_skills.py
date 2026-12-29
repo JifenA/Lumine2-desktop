@@ -585,6 +585,53 @@ def _open_travel(runtime, args: dict, target: str, region: str | None, *,
     return frame, obs, candidate, None
 
 
+# ── panel / overlay helpers for the pin click ──────────────────────────────
+
+MARKER_PANEL_HINTS = ("总标记", "更改标记名称")
+MAP_FEATURE_WORDS = ("传送锚点", "七天神像", "冒险家协会", "炼金", "合成台", "铁匠",
+                     "声望", "纪念品", "凯瑟琳", "传送门", "秘境", "深境螺旋", "征讨")
+KIND_WORDS = {"TeleportWaypoint": ("传送锚点",), "Goddess": ("七天神像",)}
+
+
+def _norm_text(value) -> str:
+    return "".join(ch for ch in str(value or "") if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+
+def _obs_texts(obs) -> list[dict]:
+    out = []
+    for item in ((obs or {}).get("texts") or []):
+        if isinstance(item, dict) and item.get("bbox") and item.get("text"):
+            out.append(item)
+    return out
+
+
+def _marker_panel_open(obs) -> bool:
+    """Custom-pin palette: clicking a player pin opens 「标记」 with 确认."""
+    joined = "".join(_norm_text(t.get("text")) for t in _obs_texts(obs))
+    if not joined:
+        return False
+    if any(_norm_text(hint) in joined for hint in MARKER_PANEL_HINTS):
+        return True
+    return "标记" in joined and "确认" in joined and "追踪" not in joined
+
+
+def _chooser_option_rows(obs, frame_size):
+    """Rows of the vertical list shown when several map icons overlap."""
+    fw, fh = frame_size
+    rows = []
+    for item in _obs_texts(obs):
+        label = _norm_text(item.get("text"))
+        if not any(word in label for word in MAP_FEATURE_WORDS) or len(label) > 14:
+            continue
+        b = item["bbox"]
+        cx, cy = (float(b[0]) + float(b[2])) / 2.0, (float(b[1]) + float(b[3])) / 2.0
+        if cy < fh * 0.05 or cy > fh * 0.95:
+            continue
+        rows.append({"text": str(item.get("text")), "label": label,
+                     "point": [cx, cy], "bbox": b})
+    return rows
+
+
 def _skill_travel(runtime, args: dict, *, steps: list[dict] | None = None,
                   tool: str = "map.travel", fallback_from: str | None = None) -> SkillResult:
     _require_map_caps(runtime)
@@ -828,36 +875,146 @@ def _skill_travel(runtime, args: dict, *, steps: list[dict] | None = None,
                            data={"target": target, "anchor": candidate, "drags": drags,
                                  "fine_adjusts": fine_adjusts, "steps": steps},
                            next_hints=["可调大 travel_ratio/click_ratio 或重试"])
-    click_point = [int(round(float(click_point[0]))), int(round(float(click_point[1])))]
-    click_result = runtime.click_point(click_point, frame_size=frame_size)
-    if isinstance(click_result, dict) and click_result.get("skipped"):
-        steps.append({"action": "click_pin_skipped", "reason": click_result.get("reason")})
-        runtime.click_point(click_point, frame_size=frame_size)
-    runtime.wait(0.6)
+    from lumine2_client.env.ui_targeting import frame_change
 
-    # ── 5) verify the panel and confirm ────────────────────────────────
-    frame2 = runtime.capture()
-    obs2 = runtime.observe(frame2, want=("state", "panel"), include_map=True)
-    panel = obs2.get("panel") if isinstance(obs2.get("panel"), dict) else {}
-    title = _text_field(panel.get("title"))
-    crumb = _text_field(panel.get("breadcrumb"))
-    if not title and not crumb:
-        from lumine2_client.env.ui_targeting import frame_change
-
-        change = frame_change(frame, frame2)
-        if change is None or change.get("changed_fraction", 1.0) < 0.02:
-            steps.append({"action": "retry_click_pin", "reason": "panel_not_open"})
+    base_click = [int(round(float(click_point[0]))), int(round(float(click_point[1])))]
+    click_point = list(base_click)
+    # One offset retry only: live 00:51 runs showed ±20 px offsets still hit
+    # the overlapping custom pin, so spend at most 2 clicks before falling back
+    # to the next anchor (daily.assist) instead of burning the action budget.
+    offsets = ((0, 0), (0, 18))
+    attempts = 0
+    marker_panel_hits = 0
+    chooser_hits = 0
+    frame2 = frame
+    obs2 = obs
+    panel: dict = {}
+    title = ""
+    crumb = ""
+    while attempts < len(offsets):
+        offset = offsets[attempts]
+        attempts += 1
+        click_point = [int(round(base_click[0] + offset[0])), int(round(base_click[1] + offset[1]))]
+        if attempts > 1:
+            steps.append({"action": "retry_click_pin", "attempt": attempts,
+                          "reason": "marker_panel" if marker_panel_hits else "panel_not_open",
+                          "point": click_point})
+        click_result = runtime.click_point(click_point, frame_size=frame_size)
+        if isinstance(click_result, dict) and click_result.get("skipped"):
+            steps.append({"action": "click_pin_skipped", "reason": click_result.get("reason")})
             runtime.click_point(click_point, frame_size=frame_size)
-            runtime.wait(0.65)
+        runtime.wait(0.6)
+        frame2 = runtime.capture()
+        obs2 = runtime.observe(frame2, want=("state", "panel", "texts"), include_map=True)
+        panel = obs2.get("panel") if isinstance(obs2.get("panel"), dict) else {}
+        title = _text_field(panel.get("title"))
+        crumb = _text_field(panel.get("breadcrumb"))
+        if title or crumb:
+            break
+        if _marker_panel_open(obs2):
+            # the click landed on a player-placed custom pin: the 「标记」 palette
+            # opened instead of a teleport panel.  ESC cancels the palette.  On
+            # the first hit zoom in a step so the overlapping pin and anchor
+            # icons separate and the projected point is more precise, then retry
+            # with a wider offset ring.
+            marker_panel_hits += 1
+            steps.append({"action": "close_marker_panel", "attempt": attempts})
+            runtime.press("esc")
+            runtime.wait(0.5)
+            frame = runtime.capture()
+            obs = runtime._observe_state(frame)
+            if runtime._category(obs) != "big_map":
+                break
+            frame_size = runtime._frame_size(frame, obs)
+            if marker_panel_hits == 1:
+                runtime.scroll(4)
+                runtime.wait(0.7)
+                frame = runtime.wait_stable(timeout=0.7, interval=0.15)
+                obs = runtime._observe_state(frame)
+                if runtime._category(obs) == "big_map":
+                    frame_size = runtime._frame_size(frame, obs)
+                    plan2 = plan_at_target()
+                    if plan2.get("located") and isinstance(plan2.get("screen"), (list, tuple)):
+                        base_click = [int(round(float(plan2["screen"][0]))),
+                                      int(round(float(plan2["screen"][1])))]
+                        offsets = ((0, 0), (34, 0), (-34, 0), (0, 32), (0, -32))
+                        attempts = 0
+                        steps.append({"action": "zoom_in_for_pin", "ratio": _zoom_ratio(obs),
+                                      "point": list(base_click)})
+            continue
+        rows = _chooser_option_rows(obs2, frame_size)
+        if rows:
+            # several map icons overlap: the game shows a vertical option list
+            # (e.g. 传送锚点 / 冒险家协会 / 炼金); pick the row that belongs to
+            # the target anchor, then the pin panel should appear.
+            chooser_hits += 1
+            kind_words = KIND_WORDS.get(str(candidate.get("type") or ""), ())
+            pick = None
+            for words in (kind_words, (str(candidate.get("name") or ""),)):
+                pick = next((r for r in rows if any(w and w in r["label"] for w in words)), None)
+                if pick:
+                    break
+            pick = pick or rows[0]
+            pick_pt = [int(round(pick["point"][0])), int(round(pick["point"][1]))]
+            steps.append({"action": "chooser_click", "text": pick["text"], "point": pick_pt,
+                          "options": [r["text"] for r in rows[:6]]})
+            runtime.click_point(pick_pt, frame_size=frame_size, bbox=pick.get("bbox"))
+            runtime.wait(0.6)
             frame2 = runtime.capture()
-            obs2 = runtime.observe(frame2, want=("state", "panel"), include_map=True)
+            obs2 = runtime.observe(frame2, want=("state", "panel", "texts"), include_map=True)
             panel = obs2.get("panel") if isinstance(obs2.get("panel"), dict) else {}
             title = _text_field(panel.get("title"))
             crumb = _text_field(panel.get("breadcrumb"))
+            if title or crumb:
+                break
+            continue
+        # nothing opened: give the click one more chance only when the frame
+        # did not change at all (the click may have been swallowed); if the
+        # screen changed but no panel came up, do not hammer random points.
+        if attempts == 1:
+            change = frame_change(frame, frame2)
+            if change is None or change.get("changed_fraction", 1.0) < 0.02:
+                continue
+            break
+        break
     matched, score = _panel_matches(candidate, target, region, title, crumb)
     steps.append({"action": "panel", "title": title or None, "breadcrumb": crumb or None,
-                  "matched": bool(matched), "score": round(float(score), 3)})
+                  "matched": bool(matched), "score": round(float(score), 3),
+                  "attempts": attempts, "marker_panel": marker_panel_hits,
+                  "chooser": chooser_hits})
     if not title and not crumb:
+        # never leave a stray overlay (marker palette / unknown panel) open: the
+        # next skill or run would start on a polluted screen (live 00:58 runs
+        # stalled for 60 s exactly like that).  Always re-observe before acting
+        # - the palette may already have been closed by the loop above, and an
+        # extra ESC on the clean map closes the map / opens the Paimon menu.
+        frame2 = runtime.capture()
+        obs2 = runtime._observe_state(frame2)
+        cleanup: list[str] = []
+        for _ in range(2):
+            cat_now = runtime._category(obs2)
+            if cat_now == "main":
+                break
+            if cat_now == "big_map" and runtime._flags(obs2).get("closable"):
+                break
+            if cat_now == "unknown":
+                break  # caller has its own bounded unknown-screen recovery
+            runtime.press("esc")
+            runtime.wait(0.45)
+            cleanup.append("esc")
+            frame2 = runtime.capture()
+            obs2 = runtime._observe_state(frame2)
+        if cleanup:
+            steps.append({"action": "cleanup_overlay", "keys": cleanup,
+                          "category": runtime._category(obs2)})
+        if marker_panel_hits:
+            return SkillResult(False, tool,
+                               f"已点击「{label}」位置，但点中的是自定义地图标记（弹出「标记」面板），已按 ESC 清理并离开",
+                               error="pin_panel_blocked",
+                               data={"target": target, "anchor": candidate, "drags": drags,
+                                     "click_point": click_point, "click_via": click_via,
+                                     "marker_panel_hits": marker_panel_hits, "steps": steps},
+                               next_hints=["该锚点图标被自定义标记遮挡：换一个附近锚点再试"])
         if click_via == "hint":
             return SkillResult(False, tool,
                                f"已按推算坐标到达「{label}」，但该区域在大地图上仍是未解锁的星图迷雾，点击未弹出传送面板（七天神像可能尚未激活/地区未解锁）",
@@ -869,7 +1026,8 @@ def _skill_travel(runtime, args: dict, *, steps: list[dict] | None = None,
                            f"已点击「{label}」位置，但未弹出传送点面板",
                            error="panel_missing",
                            data={"target": target, "anchor": candidate, "drags": drags,
-                                 "click_point": click_point, "click_via": click_via, "steps": steps},
+                                 "click_point": click_point, "click_via": click_via,
+                                 "attempts": attempts, "steps": steps},
                            next_hints=["可能点击坐标有偏差：确认地图缩放后重新定位，或改用 map.teleport 当前视野模式"])
     if not matched:
         frame2_size = runtime._frame_size(frame2, obs2)

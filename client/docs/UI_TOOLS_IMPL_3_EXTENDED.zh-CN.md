@@ -314,3 +314,39 @@ POST /map/position  {"image": b64} ->
 **测试与验收**：服务端新增 `server/tests/test_ui_stability.py`（14）、`server/tests/test_ui_resolution.py`（3，含 `/health` 版本断言）、`test_ui_assets.py` 版本字段、`test_ui_state.py` 英文确认词；服务端 UI 测试 67 + 地图 31 全过（`test_ui_*.py`、`test_map_*.py`）。客户端新增 `tests/test_ui_policy.py`（16：确认/来源/演练/开关、白名单、预算、`click_and_verify`、`verify_frames`）与 `tests/test_ui_eval.py`（7：默认套件、误操作统计、失败检查、CLI）；原 `test_ui_skills` 未知界面用例改为“禁止盲按”、`test_map_skills` 的 `map.travel` 用例来源由 `ui_call` 改为 `intent`（测试语义为显式用户指令）；客户端全套 **238 tests OK (skipped=3)**。8010 sidecar 已重启为 v6（`assets_version=v1+bgi.0.68.1-alpha.1`、`reference_size=1920x1080`、`map.loaded=true`、`warmed=true`）。
 
 **限制**：`ui_eval` 当前是“脚本化假环境 + 真实技能代码”的确定性回放，不直接重放任意录制的真实帧序列（实时 sidecar 感知回放可后续作为第二类用例扩展）；动作预算为常量默认值（未做参数化 CLI 配置）；点击白名单对没有 bbox 的规划点（如地图路线投影点）只能做画面范围校验，依赖服务端计划本身的可靠性；多语言仅补英文关键词与模板回退。
+
+### 11.4 M4 先行：每日委托确定性技能 `daily.assist` 与实机迭代（2026-12-30）
+
+**目标与约束**：实机任务「完成每日委托龙与山」；约束为不微调模型权重、不引入更大的 LLM。VLM 直控实测 527 步零 `<ui_call>`、不会主动追踪委托且误触供奉，因此把探索性决策交给确定性技能链，模型仅负责汇报结果。
+
+**新增**（`client/lumine2_client/env/daily_skills.py`，全部经 `UiSkillRuntime` 并受安全策略/动作预算约束）：
+
+- `quest.marker`：`_ensure_big_map` 开图 → HSV 找紫色每日委托标记（V 中位 ≥176、S 中位 ≥80、填充 ≥0.18，面积/尺寸按 1280 基准缩放）→ `/map/plan_route` SIFT 视图把屏幕点投影到世界坐标 → `/map/points` 取 450m 内最近传送点（`TeleportWaypoint`/`Goddess`）。
+- `nav.walk`：仅用 `/map/position`（小地图 SIFT）闭环：按住 W，按相邻两次定位位移求朝向误差，鼠标转向（在线学习 `deg/px` 增益并在方向矛盾时翻转符号），受阻时 跳跃 → 绕行（偏离目标方向 65°，左右交替，时长 2.8+0.9×轮次）→ `walk_blocked`/`walk_timeout`。
+- `dialog.auto`：F 交互 → 空格推进 → OCR 选项 → 回到主界面。
+- `daily.assist`：未知界面恢复阶梯 → 回主界面 →（J 打开任务界面，OCR 选「龙与山」行，点「追踪目标」；若已是「停止追踪」则只关界面）→ `quest.marker` → 最近锚点 `map.travel`（失败自动换下一锚点，默认最多 3 个）→ `nav.walk` 到标记 → `dialog.auto`。路由：`完成每日委托*` → `daily.assist{commission}`（`ui_intent.route_instruction`）。
+- 安全与诊断：`daily.assist` 纳入高影响确认（模型 `<ui_call>` 需 `confirm=true`）；`run.py` 首轮意图技能失败即停（`LUMINE_UI_STOP_ON_INTENT_FAILURE`，退出码 2）；`SKILL_BUDGET_OVERRIDES["daily.assist"]` 放宽预算（点击 48 / 键 72 / 拖 160 / 滚 320 / 移 200 / 转 600）；`wait()` 也校验技能总超时；`SkillError` 结果附 `action_trace`（动作计数 + 最近 40 条）；`daily_skills._dbg` 输出 `[daily] {...}` 结构化日志，`LUMINE_UI_DUMP_DIR` 下转储诊断帧 `diag_*.jpg`。
+
+**实机迭代（klvf-16，run_1–run_23）暴露的问题与修复**
+
+| run | 暴露的问题 | 修复 |
+|---|---|---|
+| 1/2 | 旧客户端无 UI 技能：527 步 0 次 `<ui_call>`、不思考、掉塔后 330 步翻背包找食物 | 启用 UI 技能；新增 `tools/monitor_run.py` 推理链监控（逐步截图/思考/告警） |
+| 3 | 加载黑屏被误判 `menu` 并“点关闭”；技能失败后模型自由操作，向七天神像执行“全部供奉” | `ui_state.observe` 对 loading 帧强制 `unknown+loading`；失败即停 + 提示词禁令 + 监控高风险词告警 |
+| 4 | 点击锚点未弹传送面板（`panel_missing`），且残留面板 | 面板校验后清理 + 提示重试 |
+| 5 | 派蒙菜单（无模板，`unknown`）上死等 60s | 稳定未知界面按 OCR：有菜单词 → ESC |
+| 6 | 传送成功但行走原地转圈（转向增益偏小 4 倍、每步打满 700px） | 每步上限降到 180px（≈19°），转后等待镜头稳定 |
+| 7 | 圣火竞技场蓝雾被判为紫色委托标记，传错锚点 | HSV 中位 V/S 阈值收紧并按 V+S 排序 |
+| 8 | 发现左上追踪的是活动任务「冒险试炼·全域镇卫」而非委托 | 新增 `_track_commission`（J → OCR 选行 → 追踪目标/已追踪） |
+| 9/10 | 确认已追踪；run_10 传送后 105s 在 389m 处 `walk_blocked`（地形 + 增益符号错误越走越远） | 行走转向改为在线学习增益（可翻转符号） |
+| 11/12/13 | 点到玩家自定义标点弹出「标记」面板（`panel_missing`）并留屏；随后从带面板的大地图/派蒙菜单出发 60s `ui_state_unknown` 且无现场证据 | 增加 `[daily]` 诊断日志 + 诊断帧转储；`map.travel` 识别「标记」面板（OCR 含 标记/总标记/确认）→ ESC → 偏移重点击 → 新错误 `pin_panel_blocked`；`daily.assist` 自动换下一锚点 |
+| 14 | 确认标点遮挡锚点；清理浮层时用过期观测多按 ESC 把地图关掉 | 清理前重新抓帧观测；`map.travel` 偏移重点击；`pin_panel_blocked` |
+| 15 | 同一区域多个锚点被标点挡住，反复 ESC/换锚点耗尽按键预算（key 25/24） | 上调 `daily.assist` 预算；`wait()` 校验超时；失败结果带 `action_trace` |
+| 16 | 回退到 1182（隆崛坡）传送成功；行走到 108m 被巨树/崖壁挡住 `walk_blocked` | 行走受阻改为绕行（替代原地跳/小侧移） |
+| 17–21 | 角色停在崖壁/巨树干上：HUD 隐藏、OCR 只有 UID 与杂字，J 无效，ESC 只能在菜单间来回 | 新增 `_recover_to_main` 阶梯：OCR 判「菜单词」→ESC、「无 UI 文本」→X 松手落地；`_track_commission` 按 J 后轮询 5s 等任务界面出现，必要时恢复后重试 |
+| 22 | 追踪、标记、传送 1182 全成功；行走 170m→108m 稳定收敛后被悬木人巨树挡住 | 增益符号与学习验证正常；绕行逻辑已加 |
+| 23 | 锚点 1304 遮挡 → 改为「ESC→放大一级→重新投影点击（偏移环 ±34px）」；测试中途并行 `map_probe` 抢焦点导致客户端暂停输入并 `click_failed` | `zoom_in_for_pin` 重试；运行期间禁止并行探针（会抢焦点） |
+
+**状态**：截至 run_23，`daily.assist` 已稳定完成「回主界面 → 追踪委托 → 地图定位标记 → 换锚点传送（含被标点遮挡时的放大重试）」；行走在直线可达段（170m→108m）已稳定；剩余卡点在悬木人巨树的高差地形与对话步骤（尚未走到）。远程主机 02:11 起暂时失联，恢复后继续。测试：client 262 OK（skipped=3，新增 `test_daily_skills` 21、`test_map_skills` 17）。
+
+**泛化到其他任务**：`_track_commission`（J → OCR 任务名 → 追踪/已追踪）与 `dialog.auto` 与任务类型无关；`quest.marker` 目前只识别每日委托的紫色菱形标记，魔神/世界任务标记颜色与形状不同，需要补充对应阈值或改用「追踪后从任务界面读取目标区域」。因此把委托技能改造成通用 `task.assist` 只需要少量适配。

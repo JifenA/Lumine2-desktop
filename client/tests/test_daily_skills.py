@@ -247,7 +247,7 @@ class DailyAssistTests(unittest.TestCase):
                                return_value=[{"screen": [515.6, 506.0], "area": 250,
                                               "bbox": [505, 496, 527, 518]}]), \
                 mock.patch("lumine2_client.env.map_skills.run_map_skill", side_effect=fake_travel):
-            result = runtime.run(SkillCall("daily.assist", {"commission": "龙与山"}, "intent"))
+            result = runtime.run(SkillCall("daily.assist", {"commission": "龙与山", "track": False}, "intent"))
         return result, game, remote, calls
 
     def test_assist_teleports_walks_and_talks(self):
@@ -277,6 +277,206 @@ class DailyAssistTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "confirmation_required")
         self.assertEqual(game.keys, [])
+
+
+class _JournalRuntime:
+    """Minimal runtime double for the quest-journal tracking helper."""
+
+    FRAME_SIZE = (1280, 720)
+
+    def __init__(self, page_texts, *, auto_close=True):
+        self.texts = list(page_texts)
+        self.auto_close = auto_close
+        self.state = "main"
+        self.pressed = []
+        self.clicks = []
+        self._frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self._t = 0.0
+
+    def _now(self):
+        return self._t
+
+    def press(self, key, hold_ms=45):
+        self.pressed.append(key)
+        if key == "j" and self.state == "main":
+            self.state = "journal"
+        elif key == "esc" and self.state != "main":
+            self.state = "main"
+        return {"key": key}
+
+    def wait(self, seconds):
+        self._t += max(0.0, float(seconds))
+
+    def wait_stable(self, **kwargs):
+        return self._frame
+
+    def capture(self):
+        return self._frame
+
+    def observe(self, frame, *, want=("state",), include_map=False):
+        return {"ui": {"category": "main" if self.state == "main" else "menu"},
+                "texts": list(self.texts), "frame_size": list(self.FRAME_SIZE)}
+
+    def _observe_state(self, frame):
+        return self.observe(frame)
+
+    @staticmethod
+    def _category(obs):
+        return obs["ui"]["category"]
+
+    @staticmethod
+    def _flags(obs):
+        return dict((obs or {}).get("ui", {}).get("flags") or {})
+
+    def _frame_size(self, frame, obs=None):
+        return self.FRAME_SIZE
+
+    def click_point(self, point, frame_size=None, *, bbox=None, reference=None):
+        self.clicks.append([int(round(point[0])), int(round(point[1]))])
+        if 1074 <= point[0] <= 1156 and 666 <= point[1] <= 693 and self.auto_close:
+            self.state = "main"
+        return {"frame_point": list(point)}
+
+
+class TrackCommissionTests(unittest.TestCase):
+    TEXTS = [
+        {"text": "委托任务", "bbox": [105, 217, 195, 238]},
+        {"text": "龙与山", "bbox": [582, 80, 655, 109]},
+        {"text": "龙与山", "bbox": [114, 249, 167, 271]},
+        {"text": "追踪目标", "bbox": [1074, 666, 1156, 693]},
+    ]
+
+    def test_track_selects_left_row_and_clicks_track_button(self):
+        rt = _JournalRuntime(self.TEXTS)
+        steps = []
+        ok, note = daily_skills._track_commission(rt, "龙与山", steps)
+        self.assertTrue(ok, note)
+        self.assertIn("j", rt.pressed)
+        # left list row centre (140.5, 260) and the 追踪目标 button centre (1115, 679.5)
+        self.assertEqual(rt.clicks[0], [140, 260])
+        self.assertEqual(rt.clicks[1], [1115, 680])
+        self.assertEqual(rt.state, "main")
+
+    def test_track_accepts_already_tracked_button(self):
+        texts = [
+            {"text": "委托任务", "bbox": [105, 217, 195, 238]},
+            {"text": "龙与山", "bbox": [114, 249, 167, 271]},
+            {"text": "取消追踪", "bbox": [1074, 666, 1170, 693]},
+        ]
+        rt = _JournalRuntime(texts)
+        steps = []
+        ok, note = daily_skills._track_commission(rt, "龙与山", steps)
+        self.assertTrue(ok, note)
+        self.assertEqual(len(rt.clicks), 1)          # row only, never clicks 取消追踪
+        self.assertEqual(rt.state, "main")
+        self.assertIn("track_already", [s.get("action") for s in steps])
+        self.assertEqual([s for s in steps if s.get("action") == "track_click"], [])
+
+    def test_track_reports_missing_commission(self):
+        texts = [{"text": "临危受命", "bbox": [114, 283, 200, 305]},
+                 {"text": "追踪目标", "bbox": [1074, 666, 1156, 693]}]
+        rt = _JournalRuntime(texts)
+        ok, note = daily_skills._track_commission(rt, "龙与山", [])
+        self.assertFalse(ok)
+        self.assertIn("没有找到委托", note)
+        self.assertEqual(rt.state, "main")  # closed the journal with ESC
+
+
+class _UnknownRuntime:
+    """Stub runtime for the unknown-screen recovery ladder.
+
+    ``state`` is one of ``climb`` (HUD hidden: only the UID is readable),
+    ``menu`` (Paimon menu: UI words) or ``main``.
+    """
+
+    def __init__(self, state="climb", *, climb_fixed_by="x", menu_fixed_by="esc",
+                 stuck_state=None):
+        self.state = state
+        self.climb_fixed_by = climb_fixed_by
+        self.menu_fixed_by = menu_fixed_by
+        self.stuck_state = stuck_state
+        self.pressed = []
+        self.clicks = []
+        self._frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    def logger(self, message):
+        pass
+
+    def press(self, key, hold_ms=45):
+        self.pressed.append(key)
+        if self.state == "climb" and key == self.climb_fixed_by:
+            self.state = self.stuck_state or "main"
+        elif self.state == "menu" and key == self.menu_fixed_by:
+            self.state = self.stuck_state or "main"
+
+    def wait(self, seconds):
+        pass
+
+    def wait_stable(self, **kwargs):
+        return self._frame
+
+    def capture(self):
+        return self._frame
+
+    def observe(self, frame, *, want=("state",), include_map=False):
+        if self.state == "main":
+            return {"ui": {"category": "main", "flags": {"in_main_ui": True}},
+                    "texts": [], "frame_size": [1280, 720]}
+        if self.state == "climb":
+            return {"ui": {"category": "unknown", "flags": {}},
+                    "texts": [{"text": "S", "bbox": [40, 90, 70, 120]},
+                              {"text": "UID: 309112085", "bbox": [1180, 690, 1275, 712]}],
+                    "frame_size": [1280, 720]}
+        if self.state == "menu":
+            return {"ui": {"category": "unknown", "flags": {}},
+                    "texts": [{"text": "角色", "bbox": [10, 200, 60, 230]},
+                              {"text": "背包", "bbox": [10, 300, 60, 330]},
+                              {"text": "任务", "bbox": [10, 400, 60, 430]}],
+                    "frame_size": [1280, 720]}
+        return {"ui": {"category": "unknown", "flags": {}}, "texts": [],
+                "frame_size": [1280, 720]}
+
+    def _observe_state(self, frame):
+        return self.observe(frame)
+
+    @staticmethod
+    def _category(obs):
+        return obs["ui"]["category"]
+
+    @staticmethod
+    def _flags(obs):
+        return dict(obs["ui"].get("flags") or {})
+
+
+class UnknownRecoveryTests(unittest.TestCase):
+    def _run(self, rt, **kwargs):
+        frame = rt.capture()
+        obs = rt._observe_state(frame)
+        steps = []
+        frame, obs, category = daily_skills._recover_unknown(rt, frame, obs, steps, **kwargs)
+        return steps, category, obs
+
+    def test_climbing_hidden_hud_drops_with_x(self):
+        rt = _UnknownRuntime("climb")
+        steps, category, _ = self._run(rt)
+        self.assertEqual(category, "main")
+        self.assertEqual(rt.pressed, ["x"])          # X = let go of the wall
+        self.assertEqual(steps[0]["reason"], "unknown_hidden")
+        self.assertEqual(rt.clicks, [])
+
+    def test_paimon_menu_closes_with_esc(self):
+        rt = _UnknownRuntime("menu")
+        steps, category, _ = self._run(rt)
+        self.assertEqual(category, "main")
+        self.assertEqual(rt.pressed, ["esc"])
+        self.assertEqual(steps[0]["reason"], "unknown_menu")
+
+    def test_stuck_screen_is_bounded(self):
+        rt = _UnknownRuntime("climb", climb_fixed_by="none")
+        steps, category, _ = self._run(rt, max_steps=3)
+        self.assertEqual(category, "unknown")
+        self.assertEqual(len(steps), 3)
+        self.assertEqual(rt.clicks, [])
 
 
 class RoutingTests(unittest.TestCase):

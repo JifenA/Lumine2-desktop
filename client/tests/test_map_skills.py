@@ -51,6 +51,11 @@ class MapGame(FakeGame):
         self.confirm_point = (500, 300)
         self.close_point = (600, 26)
         self.landing = None
+        self.marker_pin = False        # a player-placed pin sits on/near the anchor
+        self.pin_marker = None         # world coords of that custom pin (None = on the anchor)
+        self.marker_palette = False    # the 「标记」 palette is open
+        self.chooser_rows = None       # overlapping icons show a vertical option list
+        self.chooser_open = False
 
     # -- geometry -----------------------------------------------------------
     def scale(self):
@@ -78,6 +83,9 @@ class MapGame(FakeGame):
                 self.panel = None
                 self.view_center = self.player  # map opens centred on the player
                 self.touch()
+            elif key == "esc" and self.state == "big_map" and self.marker_palette:
+                self.marker_palette = False
+                self.touch()
             elif key == "esc" and self.state in ("big_map", "bag", "menu"):
                 if self.state == "big_map" and self.panel_open:
                     self.panel_open = False
@@ -94,10 +102,41 @@ class MapGame(FakeGame):
         point = (int(point[0]), int(point[1]))
         self.clicks.append(point)
         if self.state == "big_map":
-            if not self.panel_open:
+            if self.marker_palette:
+                pass  # clicks on the palette are not used by map.travel
+            elif self.chooser_open:
+                for row in (self.chooser_rows or []):
+                    b = row["bbox"]
+                    if b[0] <= point[0] <= b[2] and b[1] <= point[1] <= b[3]:
+                        self.chooser_open = False
+                        self.chooser_rows = None
+                        self.panel_open = True
+                        self.panel = self.panel_content
+                        break
+            elif not self.panel_open:
                 if self.pin_world is not None and self.pin_clickable:
                     px, py = self.world_to_screen(*self.pin_world)
-                    if abs(px - point[0]) <= 12 and abs(py - point[1]) <= 14:
+                    dx, dy = abs(px - point[0]), abs(py - point[1])
+                    if self.marker_pin:
+                        # the custom pin has a fixed ~28 px hit radius on screen;
+                        # zooming in separates it from the anchor icon
+                        if self.pin_marker is not None:
+                            mx, my = self.world_to_screen(*self.pin_marker)
+                            d_pin = max(abs(mx - point[0]), abs(my - point[1]))
+                        else:
+                            d_pin = max(dx, dy)
+                        if d_pin <= 28:
+                            self.marker_palette = True
+                        elif max(dx, dy) <= 34:
+                            self.panel_open = True
+                            self.panel = self.panel_content
+                    elif dx <= 12 and dy <= 14:
+                        if self.chooser_rows:
+                            self.chooser_open = True
+                        else:
+                            self.panel_open = True
+                            self.panel = self.panel_content
+                    elif dx <= 30 and dy <= 30:
                         self.panel_open = True
                         self.panel = self.panel_content
             else:
@@ -166,8 +205,26 @@ class MapRemote(FakeRemote):
 
     def _state_payload(self, want):
         payload = super()._state_payload(want)
-        if "panel" in want and self.game.state == "big_map" and self.game.panel_open and self.game.panel:
-            payload["panel"] = self.game.panel
+        game = self.game
+        if game.state == "big_map" and game.marker_palette:
+            # custom-pin palette covers the map close button and shows OCR text
+            payload["ui"]["flags"] = {"in_big_map": True}
+            if "panel" in want:
+                payload["panel"] = panel(None, None)
+            if "texts" in want:
+                payload["texts"] = [
+                    {"text": "标记（点击更改标记名称）", "bbox": [1330, 8, 1900, 40]},
+                    {"text": "总标记87/350", "bbox": [1330, 900, 1500, 930]},
+                    {"text": "确认", "bbox": [1620, 1010, 1700, 1040]},
+                ]
+        elif game.state == "big_map" and game.chooser_open:
+            payload["ui"]["flags"] = {"in_big_map": True}
+            if "panel" in want:
+                payload["panel"] = panel(None, None)
+            if "texts" in want:
+                payload["texts"] = [{"text": r["text"], "bbox": r["bbox"]} for r in (game.chooser_rows or [])]
+        elif "panel" in want and game.state == "big_map" and game.panel_open and game.panel:
+            payload["panel"] = game.panel
         return payload
 
     def map_points(self, *, query=None, kind=None, region=None, near=None, radius=None,
@@ -360,6 +417,63 @@ class MapTravelTests(unittest.TestCase):
         self.assertIn("click_pin", actions)
         self.assertIn("confirm_teleport", actions)
         self.assertIn("verify_position", actions)
+
+    def test_marker_pin_palette_zooms_in_separates_and_succeeds(self):
+        # A custom pin sits 26 px left of the anchor at click zoom (ratio 0.33):
+        # the first click hits the pin palette -> ESC -> map.travel zooms in a
+        # step, the pin and anchor separate to ~30 px, the next click opens the
+        # real anchor panel and the teleport goes through.
+        game, remote, runtime = self._nlz_game()
+        game.marker_pin = True
+        game.pin_world = (7842.39, 7607.96)
+        game.pin_marker = (7842.39 + 26.0 * 0.75 * 0.33 * 4.0, 7607.96)
+        result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
+                                                      "max_drags": 30}, "intent"))
+        self.assertTrue(result.ok, result.summary)
+        actions = [step.get("action") for step in result.data["steps"]]
+        self.assertIn("close_marker_panel", actions)
+        self.assertIn("zoom_in_for_pin", actions)
+        self.assertIn(("esc", True), game.keys)          # palette cancelled with ESC
+        self.assertIn((500, 300), game.clicks)           # teleport confirmed
+        self.assertLess(game.zoom_ratio, 0.30)           # zoomed in after the palette
+        self.assertEqual(game.state, "main")
+
+    def test_marker_pin_everywhere_reports_pin_panel_blocked(self):
+        game, remote, runtime = self._nlz_game()
+        game.marker_pin = True
+        # every offset still hits the player's pin
+        orig_click = game.ui_click
+        def blocked(point, **kwargs):
+            if game.state == "big_map" and not game.panel_open:
+                game.marker_palette = True
+                game.clicks.append((int(point[0]), int(point[1])))
+                return {"frame_point": list(point)}
+            return orig_click(point, **kwargs)
+        game.ui_click = blocked
+        result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
+                                                      "max_drags": 30}, "intent"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "pin_panel_blocked")
+        self.assertNotIn((500, 300), game.clicks)       # never confirmed a teleport
+        self.assertFalse(game.marker_palette)           # palette cleaned up
+
+    def test_overlapping_icons_chooser_picks_the_statue_row(self):
+        game, remote, runtime = self._nlz_game()
+        # 640x360 fake frame: the option list is a vertical column of rows
+        game.chooser_rows = [
+            {"text": "传送锚点", "bbox": [300, 140, 360, 160]},
+            {"text": "冒险家协会", "bbox": [300, 180, 380, 200]},
+            {"text": "七天神像", "bbox": [300, 220, 360, 240]},
+        ]
+        result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
+                                                      "max_drags": 30}, "intent"))
+        self.assertTrue(result.ok, result.summary)
+        actions = [step.get("action") for step in result.data["steps"]]
+        self.assertIn("chooser_click", actions)
+        chooser = next(step for step in result.data["steps"] if step.get("action") == "chooser_click")
+        self.assertEqual(chooser["text"], "七天神像")
+        self.assertIn((330, 230), game.clicks)           # row centre clicked
+        self.assertIn((500, 300), game.clicks)           # teleport confirmed
 
     def test_panel_mismatch_closes_without_confirm(self):
         game, remote, runtime = self._nlz_game()

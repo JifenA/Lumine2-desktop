@@ -117,12 +117,16 @@ class ActionBudget:
     def __init__(self, policy: UiPolicy):
         self.policy = policy
         self.counts: dict[str, int] = {}
+        self.overrides: dict[str, int] = {}
 
-    def reset(self):
+    def reset(self, overrides=None):
         self.counts = {}
+        self.overrides = dict(overrides or {})
 
     def spend(self, kind: str, amount: int = 1) -> int:
-        limit = getattr(self.policy, self.LIMITS.get(kind, ""), None)
+        limit = self.overrides.get(kind)
+        if limit is None:
+            limit = getattr(self.policy, self.LIMITS.get(kind, ""), None)
         used = self.counts.get(kind, 0) + int(amount)
         if limit is not None and used > int(limit):
             raise _skill_error(
