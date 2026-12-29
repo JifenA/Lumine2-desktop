@@ -56,3 +56,6 @@ desktop/gen/schemas/
 .workbuddy/ui_click/
 .workbuddy/wiki_icons/
 *.miora
+
+# BetterGI 模板/模型导入产物（本地从 BetterGI 仓库/发布包导入，见 tools/import_bettergi_*.py）
+server/sash/ui_assets/

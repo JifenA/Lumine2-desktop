@@ -495,6 +495,37 @@ class PerceptionEngine:
             explicit = bool(directive.get("explicit", False))
             tried = []
             plan = None
+            if kind == "template":
+                # Explicit template key/alias from the local BetterGI asset pack.
+                from sash import ui_assets as ua
+
+                pack = ua.load_assets()
+                hit, spec = (None, None)
+                if pack is not None:
+                    hit, spec = ua.resolve_template(frame, pack, target)
+                tried.append({"mode": "template", "target": target,
+                              "template": spec.key if spec is not None else None,
+                              "matched": bool(hit)})
+                if hit is not None and spec is not None:
+                    plan = {
+                        "target": target,
+                        "text": spec.key,
+                        "kind": "icon",
+                        "source": f"template:{spec.key}",
+                        "bbox": [int(v) for v in hit.bbox],
+                        "point": list(hit.point),
+                        "score": round(float(hit.score), 3),
+                        "explicit": explicit,
+                        "frame_size": [frame_size[0], frame_size[1]],
+                    }
+                results.append({
+                    "kind": kind,
+                    "target": target,
+                    "plan": plan,
+                    "tried": tried,
+                    "reason": "ok" if plan is not None else "no_match",
+                })
+                continue
             order = ("text", "icon") if kind == "click" else ("icon", "text")
             for mode in order:
                 if mode == "text":

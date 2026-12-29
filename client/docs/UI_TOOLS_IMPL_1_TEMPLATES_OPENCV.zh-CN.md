@@ -464,3 +464,14 @@ resume_inference_with(frame, tool_text)   # 工具调用轮不走 refresh_action
 - **面板位移/遮挡**：`map.teleport` 每轮重新匹配 markers，不缓存坐标；面板区域禁区固定 `x>1428` 需按实测更新。
 - **性能**：避免把全部状态模板塞进 `/ui/locate` 的 `detect_icons`；`/ui/observe` 模板数量与 ROI 控制预算 < 200ms 目标；`/map/markers` 仅跑请求的 marker 类，多尺度峰值采样避免候选爆炸。
 - **许可**：BetterGI 代码 GPLv3、模板/图标版权属米哈游；本阶段只复制素材并以 Python 重写逻辑，素材目录不提交进公开仓库（`LUMINE_UI_ASSETS_DIR` 指向本地副本）；如需对外分发需按 `BETTERGI_UI_TOOLS.zh-CN.md` 的许可注意事项评估。
+
+## 9. 实现状态（2026-12-29，M0–M2 已完成）
+
+- **M0**：`tools/import_bettergi_assets.py` 从 BetterGI 仓库导入 38 张模板并生成 `server/sash/ui_assets/manifest.json`（模板目录已 gitignore，可用 `LUMINE_UI_ASSETS_DIR` 覆盖）；`server/sash/ui_assets.py` 完成加载/ROI/缩放/局部峰值 NMS/颜色余弦校验。实测要点：状态与按钮模板用 `TM_CCOEFF_NORMED`，地图标记（`TeleportWaypoint` 等）用 `TM_CCORR_NORMED` + 颜色余弦（`metric` 字段区分）；标记缩放范围收窄为 0.85–1.20；`in_domain` 阈值 0.985、神像 0.97 以避免样本帧误检。
+- **M1**：`server/sash/ui_state.py` + `POST /ui/observe`：地图帧 → `big_map`（107ms，命中 `map_scale_button` 0.916 / `map_settings_button` 0.967 / `map_close_button` 0.995，`zoom_slider_y=540`、`zoom_ratio=0.5`，`scale_level` 待标定）；打开面板帧 → `big_map`；背包帧 → `bag` / `material`（`bag_material_checked` 1.000）。`want` 支持 `state/templates/buttons/map/texts/panel`。
+- **M2**：`server/sash/ui_map.py` + `POST /map/markers`、`POST /ui/click_template`、`/ui/locate` 的 `kind="template"`：
+  - 地图帧 `teleport_waypoint` 命中 **24/24**（PNG 与 JPEG92 均为 24，耗时约 0.5s；`panel_open=true` 时过滤右侧面板区，面板帧命中 18 个）；神像 3、秘境 ≥6。
+  - 面板 OCR（真实 HTTP + JPEG92 + RapidOCR）输出：`title=传送锚点`、`breadcrumb=璃月地中之盐`、`confirm=传送` [point 1691,1008]、`close=X` [point 1878,37]（全屏 OCR 约 8–10s，是当前瓶颈，M3 可改为面板 ROI OCR 或换 OCR 后端）。
+  - `POST /ui/click_template` `page_close_white` → point (1843,48)；别名「传送按钮」→ `go_teleport`；未知目标返回 `no_template`。
+- **测试**：新增 `server/tests/test_ui_assets.py`、`test_ui_state.py`、`test_ui_map.py`（含 TestClient 接口测试）与 `server/tests/data/ui/map_panel_ocr.json`；`python -m unittest tests.test_ui_assets tests.test_ui_state tests.test_ui_map tests.test_ui_perception` 共 **34 tests OK**；依赖本地模板与截图样本的用例在缺失时自动 skip。
+- **未做（M3+）**：客户端 `ui_remote`/`ui_skills`（`ui.observe`/`ui.return_main`/`map.teleport`）、`run.py` 技能门控与 `<tool_result>` 回灌、远程 probe；`/ui/observe` 的 `texts/panel` 路径尚未做面板 ROI OCR 优化。
