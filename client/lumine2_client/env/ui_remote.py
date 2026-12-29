@@ -16,6 +16,7 @@ import time
 UI_URL_ENV = "LUMINE_UI_URL"
 _DISABLED_VALUES = {"0", "false", "off", "no"}
 TOOL_CAPABILITIES = ("ui.observe", "map.markers", "ui.click_template")
+BAG_CAPABILITIES = ("bag.scan_frame", "bag.meta")
 
 
 def remote_ui_service_url(environ=None):
@@ -157,6 +158,34 @@ class RemoteUiClient:
         if "template" not in plan and data.get("template"):
             plan["template"] = data["template"]
         return plan
+
+    def bag_scan_frame(self, frame, *, page: str = "material", mode: str = "auto",
+                       offset_y=None, auto_align: bool = False, include_debug: bool = False,
+                       timeout=None) -> dict:
+        """POST /bag/scan_frame: recognize icon names + stack counts on a bag frame."""
+        payload = {"image": self.encode_frame(frame), "page": str(page), "mode": str(mode)}
+        if offset_y is not None:
+            payload["offset_y"] = float(offset_y)
+        if auto_align:
+            payload["auto_align"] = True
+        if include_debug:
+            payload["include_debug"] = True
+        data = self._post("/bag/scan_frame", payload, timeout)
+        if not isinstance(data.get("cells"), list) or not isinstance(data.get("grid"), dict):
+            raise RuntimeError("UI service returned an unexpected bag scan payload")
+        return data
+
+    def bag_meta(self, names, *, timeout=None) -> dict:
+        """POST /bag/meta: item metadata (page / sort order / aliases) lookup."""
+        if isinstance(names, str):
+            names = [names]
+        clean = [str(name).strip() for name in (names or []) if str(name).strip()]
+        if not clean:
+            raise ValueError("names must not be empty")
+        data = self._post("/bag/meta", {"names": clean}, timeout)
+        if not isinstance(data.get("items"), list):
+            raise RuntimeError("UI service returned an unexpected bag meta payload")
+        return data
 
     def health(self, timeout: float = 3.0) -> dict:
         response = self._session_or_create().get(self.base_url + "/health", timeout=timeout)

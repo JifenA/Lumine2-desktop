@@ -454,6 +454,37 @@ class PerceptionEngine:
         items.sort(key=lambda item: (item.bbox[1], item.bbox[0]))
         return items
 
+    def ocr_rec_only(self, image) -> str:
+        """Recognition-only OCR (no detector) for pre-cropped digit strips.
+
+        Mirrors BetterGI's ``OcrWithoutDetector``: RapidOCR with
+        ``use_det=False, use_cls=False, use_rec=True`` returns
+        ``([["text", score]], [elapsed])``; concatenate the recognised texts.
+        """
+        import numpy as np
+
+        arr = np.asarray(image)
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[..., :3]
+        arr = np.ascontiguousarray(arr, dtype=np.uint8)
+        engine = self._load_ocr()
+        with self._infer_lock:
+            result = engine(arr, use_det=False, use_cls=False, use_rec=True)
+        if isinstance(result, tuple):
+            result = result[0] if result else []
+        texts: list[str] = []
+        entries = result if isinstance(result, (list, tuple)) else []
+        for entry in entries:
+            if isinstance(entry, str):
+                texts.append(entry)
+            elif isinstance(entry, (list, tuple)) and entry:
+                first = entry[0]
+                if isinstance(first, (list, tuple)) and first:
+                    texts.append(str(first[0]))
+                elif isinstance(first, str):
+                    texts.append(first)
+        return "".join(texts)
+
     def detect_icons(self, frame, ocr_items) -> list[IconCandidate]:
         """All detectable icon candidates: template hits + Lv-label portraits."""
         frame_size = (frame.shape[1], frame.shape[0])

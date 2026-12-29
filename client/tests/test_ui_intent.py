@@ -56,6 +56,65 @@ class IntentRoutingTests(unittest.TestCase):
         self.assertTrue(ui_intent.ui_dry_run_enabled({"LUMINE_UI_DRY_RUN": "yes"}))
         self.assertIn("map.teleport", ui_intent.UI_TOOL_PROMPT_SECTION)
         self.assertIn("<ui_call", ui_intent.UI_TOOL_PROMPT_SECTION)
+        for tool in ("bag.scan", "bag.count", "bag.find"):
+            self.assertIn(tool, ui_intent.UI_TOOL_PROMPT_SECTION)
+
+
+class BagIntentRoutingTests(unittest.TestCase):
+    def test_bag_count_instructions(self):
+        cases = {
+            "背包里铁块有多少": "铁块",
+            "铁块有多少个": "铁块",
+            "背包里白铁块有多少个？": "白铁块",
+            "查询铁块的数量": "铁块",
+            "铁块还有多少": "铁块",
+            "请告诉我背包里北陆弓原胚有几个": "北陆弓原胚",
+        }
+        for text, target in cases.items():
+            with self.subTest(text=text):
+                call = ui_intent.route_instruction(text)
+                self.assertIsNotNone(call, text)
+                self.assertEqual(call.name, "bag.count")
+                self.assertEqual(call.args, {"target": target})
+
+    def test_bag_scan_instructions_and_page_words(self):
+        cases = {
+            "统计背包材料": {"page": "material"},
+            "扫描背包": {},
+            "统计一下背包": {},
+            "盘点背包里的武器": {"page": "weapon"},
+            "背包扫描": {},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                call = ui_intent.route_instruction(text)
+                self.assertIsNotNone(call, text)
+                self.assertEqual(call.name, "bag.scan")
+                self.assertEqual(call.args, expected)
+
+    def test_bag_find_instructions(self):
+        cases = {
+            "北陆弓原胚在背包哪里": "北陆弓原胚",
+            "找一下北陆弓原胚在背包哪里": "北陆弓原胚",
+            "找一下背包里的北陆弓原胚": "北陆弓原胚",
+            "背包里找北陆弓原胚": "北陆弓原胚",
+            "帮我看看铁块在背包的什么位置": "铁块",
+        }
+        for text, target in cases.items():
+            with self.subTest(text=text):
+                call = ui_intent.route_instruction(text)
+                self.assertIsNotNone(call, text)
+                self.assertEqual(call.name, "bag.find")
+                self.assertEqual(call.args, {"target": target})
+
+    def test_bag_routes_do_not_break_teleport_or_other_instructions(self):
+        call = ui_intent.route_instruction("传送到地中之盐的传送锚点")
+        self.assertEqual((call.name, call.args), ("map.teleport", {"target": "地中之盐"}))
+        for text in ("背包里有什么", "今天天气怎么样", "打开背包", "合成一个武器"):
+            with self.subTest(text=text):
+                call = ui_intent.route_instruction(text)
+                if call is not None:
+                    self.assertFalse(call.name.startswith("bag.") and call.name != "bag.scan", text)
 
 
 class UiCallParsingTests(unittest.TestCase):

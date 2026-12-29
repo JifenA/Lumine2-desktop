@@ -152,6 +152,18 @@ for _page, _label in BAG_PAGES:
         aliases=[f"{_label}页签", f"{_label}标签", _label],
         meta={"page": _page, "page_label": _label},
     ))
+    # Inactive tabs (click target when switching to another bag page).
+    # Role "bag_tab_unchecked" is deliberately excluded from state detection:
+    # only the checked (selected) tab identifies the current page.
+    TEMPLATES.append(dict(
+        key=f"bag_{_page}_unchecked",
+        src=f"{ELEMENT}/bag_{_page}_unchecked.png",
+        role="bag_tab_unchecked",
+        threshold=0.80,
+        roi=[0, 0, 1920, 108],
+        aliases=[f"{_label}页签未选中", f"{_label}未选中页签"],
+        meta={"page": _page, "page_label": _label, "selected": False},
+    ))
 
 STATES = {
     "in_main_ui": {"all": ["paimon_menu"]},

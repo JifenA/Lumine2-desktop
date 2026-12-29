@@ -50,6 +50,47 @@ _OBSERVE_RE = re.compile(
     r"(?:看看|看一下|查看|识别|判断|瞧瞧)(?:现在|当前|目前)?(?:是|在)?(?:什么|哪个|啥)?(?:界面|页面)"
     r"|识别当前界面|当前是什么界面|现在是什么界面"
 )
+_BAG_SCAN_RE = re.compile(
+    r"(?:统计|统计一下|扫描|扫描一下|清点|盘点|列一下)(?:一下)?(?:我的|背包里的?|整个)?背包"
+    r"|背包(?:全量)?(?:扫描|统计|清单|物品列表)"
+)
+_BAG_FIND_RE = re.compile(
+    r"(?:找|找一下|找找|寻找|查找|查一查|查)(?:一下)?(?P<t1>[^，。,.!！?？]{1,20}?)"
+    r"在(?:我的)?(?:背包|包里)(?:的)?(?:哪里|哪儿|什么位置|哪个位置|第几[页格行]?|哪一?[页格行])?"
+    r"|(?P<t2>[^，。,.!！?？]{1,20}?)在(?:我的)?(?:背包|包里)(?:的)?(?:哪里|哪儿|什么位置|哪个位置|第几[页格行]?)"
+    r"|(?:背包|包里)(?:里|中)?(?:找|找一下|找找|寻找|查|查一下|查查)(?:一下)?(?P<t3>[^，。,.!！?？]{1,20})$"
+    r"|(?:找|找一下|找找|寻找|查找)(?:一下)?(?:背包|包里)(?:里|中)?(?:的)?(?P<t4>[^，。,.!！?？]{1,20})$"
+)
+_BAG_COUNT_RES = (
+    re.compile(
+        r"^(?:请问|请|帮我|帮忙|查一下|查查|查询|查|看看|看一下|告诉我|我想知道)*"
+        r"(?:我的|背包里的?|背包中|背包)?(?P<target>[^，。,.!！?？\s]{1,20}?)"
+        r"(?:在背包(?:里|中)?)?(?:还)?(?:有|剩)(?:多少|几个)(?:个|个呢|呢)?[啊呀吗？?。.!！\s]*$"
+    ),
+    re.compile(
+        r"^(?:请问|请|帮我|帮忙|查一下|查查|查询|查|看看|看一下|告诉我|我想知道)*"
+        r"(?:我的|背包里的?|背包中|背包)?(?P<target>[^，。,.!！?？\s]{1,20}?)"
+        r"的?(?:数量|个数)(?:是)?(?:多少|几个)?[啊呀吗？?。.!！\s]*$"
+    ),
+)
+_BAG_PAGE_WORDS = (
+    ("材料", "material"), ("武器", "weapon"), ("圣遗物", "artifact"),
+    ("养成道具", "characterdevelopmentitem"), ("养成", "characterdevelopmentitem"),
+    ("食物", "food"), ("小道具", "gadget"), ("任务", "quest"),
+    ("贵重物品", "preciousitem"), ("贵重道具", "preciousitem"), ("摆设", "furnishing"),
+)
+_BAG_TARGET_STOPWORDS = {
+    "物品", "东西", "材料", "道具", "什么", "哪些", "多少", "数量", "装备", "武器",
+    "背包", "我", "这个", "那个", "一下", "全部", "所有",
+}
+_BAG_TARGET_PREFIX_RE = re.compile(
+    r"^(?:请问|请|帮我|帮忙|查一下|查查|查询|查|看看|看一下|找一下|找|找找|告诉我|我想知道|"
+    r"我的|我|背包里的|背包中的|背包里|背包中|背包|的|一下)+"
+)
+_BAG_TARGET_SUFFIX_RE = re.compile(
+    r"(?:在背包(?:里|中)?(?:哪里|哪儿|什么位置|第几[页格行]?)?|的?(?:数量|个数)|"
+    r"(?:还)?有(?:多少|几个)(?:个)?|放在哪(?:里|儿)?|的)+$"
+)
 # Targets that indicate a gameplay instruction rather than a place to teleport.
 _NON_PLACE_WORDS = (
     "打怪", "刷怪", "杀", "找", "采", "抓", "买", "卖", "做", "完成", "领",
@@ -74,6 +115,51 @@ def _is_generic_target(target: str) -> bool:
     return target in _GENERIC_TARGET_WORDS
 
 
+def _clean_bag_target(value: str) -> str:
+    target = (value or "").strip(" 「」『』“”\"'《》，。,.!！?？")
+    for _ in range(2):
+        target = _BAG_TARGET_PREFIX_RE.sub("", target)
+        target = _BAG_TARGET_SUFFIX_RE.sub("", target)
+        target = target.strip(" 的")
+    return target
+
+
+def _valid_bag_target(target: str) -> bool:
+    if not target or len(target) > 20:
+        return False
+    if target in _BAG_TARGET_STOPWORDS:
+        return False
+    if any(word in target for word in ("多少", "几个", "哪些", "什么", "怎么样")):
+        return False
+    return True
+
+
+def _route_bag(text: str, source: str):
+    from lumine2_client.env.ui_skills import SkillCall
+
+    if _BAG_SCAN_RE.search(text) and "背包" in text:
+        args: dict = {}
+        for word, page in _BAG_PAGE_WORDS:
+            if word in text:
+                args["page"] = page
+                break
+        return SkillCall("bag.scan", args, source)
+    match = _BAG_FIND_RE.search(text)
+    if match:
+        target = _clean_bag_target(match.group("t1") or match.group("t2")
+                                   or match.group("t3") or match.group("t4") or "")
+        if _valid_bag_target(target):
+            return SkillCall("bag.find", {"target": target}, source)
+    for pattern in _BAG_COUNT_RES:
+        match = pattern.match(text)
+        if not match:
+            continue
+        target = _clean_bag_target(match.group("target"))
+        if _valid_bag_target(target):
+            return SkillCall("bag.count", {"target": target}, source)
+    return None
+
+
 def route_instruction(text: str, *, source: str = "intent"):
     """Map an obvious menu instruction to a ``SkillCall``, else ``None``."""
     if not text:
@@ -88,6 +174,9 @@ def route_instruction(text: str, *, source: str = "intent"):
         return SkillCall("ui.return_main", {}, source)
     if _OBSERVE_RE.search(raw) and len(raw) <= 24:
         return SkillCall("ui.observe", {}, source)
+    bag_call = _route_bag(raw, source)
+    if bag_call is not None:
+        return bag_call
     match = _TELEPORT_RE.match(raw)
     if match:
         target = _clean_target(match.group("target"))
@@ -114,7 +203,11 @@ UI_TOOL_PROMPT_SECTION = (
     "<ui_call name=\"工具名\">{\"参数\":\"值\"}</ui_call>。"
     "可用工具：map.teleport（参数 target=锚点名/地区名，可选 region；客户端自动开图、匹配锚点、"
     "点选并核对面板面包屑、点击「传送」）；ui.observe（识别当前界面，无可选参数）；"
-    "ui.return_main（关闭菜单/地图/弹窗回到主界面）。"
+    "ui.return_main（关闭菜单/地图/弹窗回到主界面）；"
+    "bag.scan（可选参数 page=材料/武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设；客户端自动打开背包、"
+    "切页、滚动并识别每格物品与数量，返回汇总）；bag.count（参数 target=物品名；客户端按元数据定位背包页、"
+    "扫描并累加同名格数量）；bag.find（参数 target=物品名，可选 click=true 打开详情）。"
+    "背包数量/位置问题必须调用 bag.* 工具，不要凭印象或截图猜测数量。"
     "你只需给出目标名称；坐标、点击、翻页、滚动由客户端工具完成，不要在动作块里计算鼠标移动。"
     "每轮最多调用一个工具；工具执行后客户端会返回以 <tool_result> 开头的结果和新截图，"
     "请以 <tool_result> 为准，忽略此前对界面的猜测，再决定继续调用工具或输出动作。"

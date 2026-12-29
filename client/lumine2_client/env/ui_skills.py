@@ -29,7 +29,7 @@ CATEGORY_LABELS = {
 CLOSE_TEMPLATE_PREFERENCE = ("page_close_white", "map_close_button", "close_x")
 CANCEL_TEMPLATE_PREFERENCE = ("btn_black_cancel", "btn_white_cancel", "page_close_white")
 GENERIC_TARGET_WORDS = {"传送锚点", "锚点", "七天神像", "神像", "秘境", "征讨领域", "传送点", "传送"}
-TOOL_CATALOG = ("ui.observe", "ui.return_main", "map.teleport")
+TOOL_CATALOG = ("ui.observe", "ui.return_main", "map.teleport", "bag.scan", "bag.count", "bag.find")
 
 
 @dataclass
@@ -280,6 +280,85 @@ class UiSkillRuntime:
         self.actions.append({"type": "click", "frame_point": target,
                              "frame_size": list(size),
                              "skipped": bool(isinstance(result, dict) and result.get("skipped"))})
+        return result
+
+    def _client_rect(self):
+        rect = getattr(self.game, "client_rect", None)
+        if callable(rect):
+            try:
+                rect = rect()
+            except Exception:
+                rect = None
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            return tuple(int(v) for v in rect)
+        hwnd = getattr(self.game, "game_hwnd", None)
+        if hwnd:
+            try:
+                from lumine2_client.env import windows_input as inputs
+
+                return inputs.get_client_rect_on_screen(hwnd)
+            except Exception:
+                return None
+        return None
+
+    def move_cursor(self, point, frame_size=None):
+        """Move the mouse cursor to a frame point without clicking (hover)."""
+        self._require_focus()
+        self._check_stop()
+        if frame_size is None:
+            frame_size = self.last_frame_size
+        size = (int(frame_size[0]), int(frame_size[1]))
+        target = [int(point[0]), int(point[1])]
+        if self.dry_run:
+            record = {"dry_run": True, "frame_point": target, "frame_size": list(size)}
+            self.actions.append({"type": "move_cursor", **record})
+            return record
+        hook = getattr(self.game, "ui_move_cursor", None)
+        if callable(hook):
+            try:
+                result = hook((target[0], target[1]), size)
+            except Exception as exc:
+                raise SkillError("input_failed", f"移动光标失败: {exc}") from exc
+        else:
+            rect = self._client_rect()
+            if rect is None:
+                raise SkillError("input_failed", "无法确定游戏窗口客户区，无法移动光标")
+            from lumine2_client.env.ui_targeting import frame_point_to_screen
+            from lumine2_client.env import windows_input as inputs
+
+            screen_x, screen_y = frame_point_to_screen(target, rect, size)
+            if not inputs.set_cursor_pos(screen_x, screen_y):
+                raise SkillError("input_failed", "移动光标失败")
+            result = {"screen_point": [int(screen_x), int(screen_y)]}
+        self.actions.append({
+            "type": "move_cursor", "frame_point": target, "frame_size": list(size),
+            "screen_point": result.get("screen_point") if isinstance(result, dict) else None,
+        })
+        return result
+
+    def scroll(self, notches: int):
+        """Send mouse wheel notches at the current cursor position (negative = down)."""
+        self._require_focus()
+        self._check_stop()
+        value = int(notches)
+        if self.dry_run:
+            record = {"dry_run": True, "notches": value}
+            self.actions.append({"type": "scroll", **record})
+            return record
+        hook = getattr(self.game, "ui_scroll", None)
+        if callable(hook):
+            try:
+                result = hook(value)
+            except Exception as exc:
+                raise SkillError("input_failed", f"滚轮注入失败: {exc}") from exc
+        else:
+            from lumine2_client.env import windows_input as inputs
+
+            sent = inputs.scroll(value)
+            if sent is False:
+                raise SkillError("input_failed", f"滚轮注入失败 ({value})")
+            result = {"notches": value}
+        self.actions.append({"type": "scroll", "notches": value})
         return result
 
     def wait_stable(self, *, timeout: float = 1.5, diff_threshold: float = 0.02,
@@ -559,6 +638,23 @@ class UiSkillRuntime:
                            data={"attempts": 6, "category": last_category, "steps": steps},
                            error="return_main_failed",
                            next_hints=["当前界面无法识别或关闭，请人工查看游戏画面"])
+
+    # ── bag.scan / bag.count / bag.find (stage 2 M3/M4) ───────────────────
+
+    def _skill_bag_scan(self, args: dict) -> SkillResult:
+        from lumine2_client.env.bag_skills import run_bag_skill
+
+        return run_bag_skill(self, "bag.scan", args)
+
+    def _skill_bag_count(self, args: dict) -> SkillResult:
+        from lumine2_client.env.bag_skills import run_bag_skill
+
+        return run_bag_skill(self, "bag.count", args)
+
+    def _skill_bag_find(self, args: dict) -> SkillResult:
+        from lumine2_client.env.bag_skills import run_bag_skill
+
+        return run_bag_skill(self, "bag.find", args)
 
     # ── map.teleport (v1: pins visible in the current map view) ───────────
 

@@ -286,6 +286,7 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 | --- | --- | --- |
 | `LUMINE_UI_MODELS_DIR` | `server/sash/ui_assets/models/bettergi` | 模型与 `manifest.json` 所在目录；指向空目录时 `/health.models.available=false`，服务仍正常 |
 | `LUMINE_ONNX_PROVIDER` | `cpu` | `cpu` / `cuda` / `dml`；请求的 provider 不可用时自动回退 `cpu`，原因记入 `/health.models.warnings`（GPU 需自行安装 `onnxruntime-gpu`，且 8000 推理服务已占显存，默认 CPU） |
+| `LUMINE_UI_RECOGNIZER` | `item`（manifest `recognizer_default`） | `item` = ItemV2 余弦（默认，40/40）；`grid` = GridIcon 距离备选（实验，约 30/40） |
 
 **导入方式**：从 BetterGI release（含 `Assets/Model`）导入并校验：
 
@@ -297,3 +298,19 @@ server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check 
 `--src` 支持 release 根目录、`Assets/Model` 目录或 release `.7z`（需 7z/7za）。`/health.models` 报告 `available`、`loaded`、`provider`、各识别器原型数与维度（`recognizers.item/grid/avatar`）、各文件 `md5_ok` 与 `errors`；导入脚本校验 6 个文件的 md5/sha256、ONNX 输入输出名与 CSV 行数/维度。缺失必需文件（`item.onnx`/`item.csv`）时导入返回非零并打印 release 下载提示；3 个可选模型（GridIcon 与 Avatar 的 onnx/csv）缺失只警告。
 
 **回滚**：删除 `server/sash/ui_assets/models/bettergi` 或把 `LUMINE_UI_MODELS_DIR` 指向空目录即可；阶段一接口与行为不变。
+
+### F.2 阶段二背包技能（`bag.scan` / `bag.count` / `bag.find`）
+
+阶段二在客户端 UI 技能里新增 3 个背包工具（同样受 `LUMINE_UI_TOOLS=1`、`LUMINE_UI_DRY_RUN` 控制；`LUMINE_UI_TOOLS=0` 时全部停用）。要求 8010 sidecar 额外具备 `bag.scan_frame`、`bag.meta` 能力（`/health.capabilities`）；缺少时 bag 技能返回 `unsupported_capability` 并提示升级 sidecar，阶段一的 `map.teleport` 等不受影响。需先导入模型（F.1）。
+
+| 工具 | 参数 | 行为与返回 |
+| --- | --- | --- |
+| `bag.scan` | `page`（材料/武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设，默认材料）、`mode`(auto)、`max_screens`(4, ≤8)、`scroll_notches`(6, 1–12) | 从主界面/其它界面自动打开背包并切到目标页签（点击 `bag_<page>_unchecked` 模板）→ 光标移到网格 → 回滚到顶部 → 逐屏扫描并合并重叠行 → 返回预计算汇总 `summary`（如 `材料页共 40 格（40 种）；可读数量合计 2115 个；数量最多：铁块 1047、白铁块 537、水晶块 101、蒲公英籽 76；8 格数量被遮挡未读出`）与 `data.items`（按数量降序，`count` 可读合计或 null、`unreadable` 未读格数）；`data` 不附逐格长列表 |
+| `bag.count` | `target`（物品名/别名）、可选 `page`、`verify_low_confidence`(true) | 查 `/bag/meta` 定位背包页（「白铁」等内置简称可映射到白铁块；未收录且未给 `page` → `item_not_in_metadata`）；只扫该页并把所有同名格数量相加（跨屏重叠只算一次）；低置信格（候选含目标且分数≥0.60）点击后 OCR 详情文字确认（需规范化完全相等或相似度≥0.85，避免「铁块」被「白铁块」误确认）；返回 `材料页：铁块 × 1047，第 2 行第 7 列`；目标存在但数量被遮挡 → `error="count_unreadable"`（不猜数字）；找不到 → `error="item_not_found"` 并附扫描范围 |
+| `bag.find` | `target`、可选 `page`、`click`(false，打开详情)、`verify_low_confidence` | 返回 `「北陆弓原胚」在材料页第 1 行第 3 列，数量 3` 与 `data.cells[{row,col(1 基),count,count_ok,score,bbox}]`；`click=true` 且目标在当前屏时点击打开详情并把详情 OCR 文本放入 `data.detail_texts`，否则 `clicked:false, click_reason:"not_on_current_screen"` |
+
+启动指令示例：“背包里铁块有多少”（→ `bag.count`）、“统计背包材料”（→ `bag.scan`）、“北陆弓原胚在背包哪里”（→ `bag.find`）；思考链中也可输出 `<ui_call name="bag.count">{"target":"铁块"}</ui_call>`。结果按与阶段一相同的 `<tool_result>` 格式回灌（技能轮动作丢弃、不触发 action-only 刷新）。
+
+**回滚/降级**：`LUMINE_UI_TOOLS=0` 或 `LUMINE_UI_DRY_RUN=1`（零输入演练）；模型缺失时 `/bag/*` 返回 503、客户端技能得到明确错误；`bag.scan`/`count`/`find` 失败均返回结构化 `error` 与 `next_hints`，不会崩溃或误注入。
+
+**当前限制**：真实游戏滚轮步长未标定（`scroll_notches` 默认 6，若一次滚动跨过多行导致合并漏行，改小该值或减小 `max_screens` 重试；M5 远程实测后再固化默认值）；回滚到顶部与逐屏扫描使首次 `bag.scan` 约 1s/屏 + 每屏对齐约 0.7s（仅 `offset_y` 未知时）；单次只扫一个页签，跨页物品需多次调用；`mode=grid` 备选仅实验（约 30/40）；`/bag/scan_frame` 的 `mode=wiki` 未实现；背包详情校验依赖全屏 OCR（`want=["state","texts"]`），仅在低置信格或 `click=true` 时触发。

@@ -8,6 +8,9 @@ grounding + UI-state / map-marker template perception off the game PC:
     POST /ui/observe        -> {"image", "want":["state","templates","map","texts","panel","buttons"]}
     POST /map/markers       -> {"image", "classes"?, "panel_open"?} -> map pins + big-map info
     POST /ui/click_template -> {"image", "target":"<template_key|alias>"} -> click plan
+    POST /bag/scan_frame    -> {"image", "page"?, "mode"?(auto|item|grid), "offset_y"?, "auto_align"?}
+    POST /bag/meta          -> {"names":[...]} -> page/sort_order/aliases from item.csv
+    POST /bag/recognize_icon-> {"image"} -> single icon prediction (debug/tests)
 
 Start with::
 
@@ -27,6 +30,9 @@ import threading
 from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from sash import bag_meta as bm
+from sash import grid_scan as gs
+from sash import item_recognizer as irec
 from sash import ui_assets as ua
 from sash import ui_map as um
 from sash import ui_models as umodels
@@ -34,8 +40,11 @@ from sash import ui_state as us
 from sash.ui_perception import PerceptionEngine, decode_image
 
 SERVICE_NAME = "ui-perceive"
-SERVICE_VERSION = 3
-CAPABILITIES = ["ui.locate", "ui.observe", "map.markers", "ui.click_template"]
+SERVICE_VERSION = 4
+CAPABILITIES = [
+    "ui.locate", "ui.observe", "map.markers", "ui.click_template",
+    "bag.scan_frame", "bag.meta", "bag.recognize_icon",
+]
 
 ENGINE = PerceptionEngine()
 
@@ -77,6 +86,7 @@ app = FastAPI(title="Lumine UI Perception", lifespan=lifespan)
 
 @app.get("/health")
 def health():
+    models_info = umodels.models_summary()
     return {
         "ok": True,
         "service": SERVICE_NAME,
@@ -86,7 +96,11 @@ def health():
         "templates": [template.key for template in ENGINE.templates],
         "capabilities": CAPABILITIES,
         "assets": _assets_summary(),
-        "models": umodels.models_summary(),
+        "models": models_info,
+        "bag": {
+            "recognizer_mode": irec.default_mode(),
+            "models_loaded": bool(models_info.get("loaded")),
+        },
     }
 
 
@@ -212,6 +226,91 @@ async def ui_click_template(request: Request):
         "frame_size": [int(frame.shape[1]), int(frame.shape[0])],
     }
     return {"ok": True, "target": target, "template": spec.key, "plan": plan, "score": plan["score"]}
+
+
+async def _bag_recognizer(mode):
+    try:
+        return await run_in_threadpool(irec.get_item_recognizer, mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/bag/scan_frame")
+async def bag_scan_frame(request: Request):
+    payload = await _read_payload(request)
+    frame = await _read_image(payload)
+    page = payload.get("page", "material")
+    if not isinstance(page, str) or not page.strip():
+        raise HTTPException(status_code=400, detail="'page' must be a non-empty string")
+    mode = payload.get("mode", "auto")
+    if not isinstance(mode, str):
+        raise HTTPException(status_code=400, detail="'mode' must be a string")
+    mode_key = mode.strip().lower()
+    if mode_key in ("", "auto"):
+        mode_key = None
+    elif mode_key not in ("item", "grid"):
+        raise HTTPException(status_code=400, detail="'mode' must be auto|item|grid")
+    auto_align = bool(payload.get("auto_align", False))
+    offset_y = payload.get("offset_y")
+    if offset_y is not None:
+        if isinstance(offset_y, bool) or not isinstance(offset_y, (int, float)):
+            raise HTTPException(status_code=400, detail="'offset_y' must be a number")
+        offset_y = float(offset_y)
+    include_debug = bool(payload.get("include_debug", False))
+    grid = payload.get("grid")
+    if grid is not None and not isinstance(grid, dict):
+        raise HTTPException(status_code=400, detail="'grid' must be an object")
+    recognizer = await _bag_recognizer(mode_key)
+    try:
+        result = await run_in_threadpool(
+            gs.scan_frame, frame, page=page, mode=mode, recognizer=recognizer,
+            ocr_rec=ENGINE.ocr_rec_only, offset_y=offset_y, auto_align=auto_align,
+            include_debug=include_debug, grid_override=grid,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    result["ok"] = True
+    return result
+
+
+@app.post("/bag/meta")
+async def bag_meta(request: Request):
+    payload = await _read_payload(request)
+    names = payload.get("names")
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise HTTPException(status_code=400, detail="'names' must be a list of strings")
+    if len(names) > 64:
+        raise HTTPException(status_code=400, detail="'names' exceeds 64 entries")
+    try:
+        items = await run_in_threadpool(bm.lookup_names, [name.strip() for name in names])
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.post("/bag/recognize_icon")
+async def bag_recognize_icon(request: Request):
+    payload = await _read_payload(request)
+    icon = await _read_image(payload)
+    mode = payload.get("mode")
+    if mode is not None and not isinstance(mode, str):
+        raise HTTPException(status_code=400, detail="'mode' must be a string")
+    mode_key = (mode or "").strip().lower() or None
+    if mode_key not in (None, "item", "grid"):
+        raise HTTPException(status_code=400, detail="'mode' must be item|grid")
+    recognizer = await _bag_recognizer(mode_key)
+    prediction = await run_in_threadpool(recognizer.recognize, icon)
+    return {
+        "ok": True,
+        "prediction": prediction.as_dict() if prediction is not None else None,
+        "recognizer": recognizer.describe(),
+    }
 
 
 def main(argv=None):

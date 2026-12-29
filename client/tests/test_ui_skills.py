@@ -489,10 +489,11 @@ class MapTeleportSkillTests(unittest.TestCase):
 
     def test_unknown_skill_returns_hints(self):
         game, remote, runtime, points = self._setup("main")
-        result = runtime.run(SkillCall("bag.scan", {}, "ui_call"))
+        result = runtime.run(SkillCall("bag.explode", {}, "ui_call"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "unknown_skill")
         self.assertIn("map.teleport", result.next_hints)
+        self.assertIn("bag.scan", result.next_hints)
 
 
 if __name__ == "__main__":

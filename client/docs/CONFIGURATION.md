@@ -281,6 +281,7 @@ Stage 2 adds the BetterGI release `Assets/Model` assets (item icon embedding ONN
 | --- | --- | --- |
 | `LUMINE_UI_MODELS_DIR` | `server/sash/ui_assets/models/bettergi` | Directory holding the models and `manifest.json`; pointing it at an empty directory yields `/health.models.available=false` while the service keeps running |
 | `LUMINE_ONNX_PROVIDER` | `cpu` | `cpu` / `cuda` / `dml`; unavailable providers fall back to `cpu` with the reason in `/health.models.warnings` (GPU needs `onnxruntime-gpu`; the 8000 inference server already uses most VRAM, so CPU is the default) |
+| `LUMINE_UI_RECOGNIZER` | `item` (manifest `recognizer_default`) | `item` = ItemV2 cosine (default, 40/40); `grid` = GridIcon distance fallback (experimental, ~30/40) |
 
 **Import**: from a BetterGI release (containing `Assets/Model`):
 
@@ -292,3 +293,19 @@ server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check 
 `--src` accepts the release root, the `Assets/Model` directory, or the release `.7z` archive (needs 7z/7za). `/health.models` reports `available`, `loaded`, `provider`, prototype counts/dims per recognizer (`recognizers.item/grid/avatar`), per-file `md5_ok`, and `errors`; the import script checks md5/sha256 of all 6 files, ONNX input/output names and CSV row counts/dims. Missing required files (`item.onnx`/`item.csv`) make the import exit non-zero with a release download hint; the 3 optional models (GridIcon and Avatar onnx/csv) only warn when absent.
 
 **Rollback**: delete `server/sash/ui_assets/models/bettergi` or point `LUMINE_UI_MODELS_DIR` at an empty directory; stage-1 endpoints and behaviour are unchanged.
+
+### F.2 Stage-2 Bag Skills (`bag.scan` / `bag.count` / `bag.find`)
+
+Stage 2 adds three bag tools to the client UI skills (same `LUMINE_UI_TOOLS=1` / `LUMINE_UI_DRY_RUN` switches; `LUMINE_UI_TOOLS=0` disables them). The 8010 sidecar must additionally advertise `bag.scan_frame` and `bag.meta` in `/health.capabilities`; an older sidecar makes bag skills return `unsupported_capability` while stage-1 skills keep working. Models must be imported first (F.1).
+
+| Tool | Arguments | Behaviour / result |
+| --- | --- | --- |
+| `bag.scan` | `page` (材料/武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设, default 材料), `mode`(auto), `max_screens`(4, ≤8), `scroll_notches`(6, 1–12) | Opens the bag from main/other screens, switches to the page tab (clicks `bag_<page>_unchecked`), hovers the grid, scrolls back to top, scans screen by screen and merges overlapping rows. Returns a client-precomputed `summary` (e.g. `材料页共 40 格（40 种）；可读数量合计 2115 个；数量最多：铁块 1047、白铁块 537、水晶块 101、蒲公英籽 76；8 格数量被遮挡未读出`) and `data.items` sorted by count (`count` readable total or null, `unreadable` slot count); no long per-cell list |
+| `bag.count` | `target` (item name/alias), optional `page`, `verify_low_confidence`(true) | Resolves the bag page via `/bag/meta` (built-in shorthands like 白铁→白铁块; unknown name without `page` → `item_not_in_metadata`), scans only that page, sums every cell with the exact item name (overlapping rows counted once). Low-confidence cells (candidate matches with score ≥0.60) are clicked and verified through the detail OCR text (normalised exact match or similarity ≥0.85, so 铁块 is never confirmed by 白铁块). Returns `材料页：铁块 × 1047，第 2 行第 7 列`; found but unreadable count → `error="count_unreadable"` (never guesses); not found → `error="item_not_found"` with scan scope |
+| `bag.find` | `target`, optional `page`, `click`(false, open detail), `verify_low_confidence` | Returns `「北陆弓原胚」在材料页第 1 行第 3 列，数量 3` and `data.cells[{row,col(1-based),count,count_ok,score,bbox}]`; with `click=true` and the target on the current screen it clicks the cell and puts the detail OCR texts in `data.detail_texts`, else `clicked:false, click_reason:"not_on_current_screen"` |
+
+Example startup instructions: “背包里铁块有多少” (→ `bag.count`), “统计背包材料” (→ `bag.scan`), “北陆弓原胚在背包哪里” (→ `bag.find`); thoughts may also emit `<ui_call name="bag.count">{"target":"铁块"}</ui_call>`. Results feed back as the same `<tool_result>` message as stage 1 (skill-round action discarded, no action-only refresh).
+
+**Rollback/degradation**: `LUMINE_UI_TOOLS=0` or `LUMINE_UI_DRY_RUN=1` (zero-input preview); missing models make `/bag/*` return 503 and the skill reports a clear error; every bag skill failure returns a structured `error` and `next_hints` instead of crashing or injecting wrong input.
+
+**Current limits**: the real-game wheel step is not calibrated yet (`scroll_notches` defaults to 6; if one scroll jumps over rows, lower it or lower `max_screens`; calibrate in M5); reset-to-top + per-screen scanning costs ~1s/screen plus ~0.7s alignment when `offset_y` is unknown; one call scans one tab only; `mode=grid` is experimental (~30/40); `/bag/scan_frame` `mode=wiki` is not implemented; detail verification uses full-frame OCR (`want=["state","texts"]`) only for low-confidence cells or `click=true`.

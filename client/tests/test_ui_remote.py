@@ -282,6 +282,60 @@ class ToolEndpointTests(unittest.TestCase):
         self.assertEqual(ui_remote.missing_capabilities(None),
                          ["ui.observe", "map.markers", "ui.click_template"])
         self.assertEqual(ui_remote.service_capabilities({"capabilities": "ui.observe"}), set())
+        self.assertEqual(ui_remote.BAG_CAPABILITIES, ("bag.scan_frame", "bag.meta"))
+
+    def test_bag_scan_frame_payload_and_validation(self):
+        session = _FakeSession({"ok": True, "cells": [], "grid": {"columns": 8, "rows_visible": 5},
+                                "page": "material", "page_label": "材料"})
+        client = ui_remote.RemoteUiClient("http://x", timeout=45.0, session=session)
+        data = client.bag_scan_frame(self._frame(), page="材料", mode="item", auto_align=True,
+                                     include_debug=True, timeout=30.0)
+        url, payload, timeout = session.calls[0]
+        self.assertEqual(url, "http://x/bag/scan_frame")
+        self.assertEqual(timeout, 30.0)
+        self.assertEqual(payload["page"], "材料")
+        self.assertEqual(payload["mode"], "item")
+        self.assertTrue(payload["auto_align"])
+        self.assertTrue(payload["include_debug"])
+        self.assertNotIn("offset_y", payload)
+        self.assertTrue(payload["image"])
+        self.assertEqual(data["grid"]["columns"], 8)
+        self.assertIn("client_ms", data)
+
+        session2 = _FakeSession({"ok": True, "cells": [], "grid": {}})
+        ui_remote.RemoteUiClient("http://x", timeout=45.0, session=session2).bag_scan_frame(
+            self._frame(), offset_y=-37.5)
+        _, payload2, timeout2 = session2.calls[0]
+        self.assertEqual(payload2["offset_y"], -37.5)
+        self.assertEqual(payload2["page"], "material")
+        self.assertEqual(payload2["mode"], "auto")
+        self.assertNotIn("auto_align", payload2)
+        self.assertEqual(timeout2, 45.0)
+
+        bad = ui_remote.RemoteUiClient("http://x", session=_FakeSession({"ok": True, "cells": []}))
+        with self.assertRaises(RuntimeError):
+            bad.bag_scan_frame(self._frame())
+
+    def test_bag_meta_payload_and_validation(self):
+        session = _FakeSession({"ok": True, "items": [
+            {"name": "铁块", "found": True, "page": "material", "page_label": "材料",
+             "sort_order": 21, "aliases": ["铁块"]},
+        ]})
+        client = ui_remote.RemoteUiClient("http://x", session=session)
+        data = client.bag_meta("铁块")
+        url, payload, _ = session.calls[0]
+        self.assertEqual(url, "http://x/bag/meta")
+        self.assertEqual(payload, {"names": ["铁块"]})
+        self.assertEqual(data["items"][0]["page"], "material")
+
+        session2 = _FakeSession({"ok": True, "items": []})
+        ui_remote.RemoteUiClient("http://x", session=session2).bag_meta(["铁块", " 白铁块 ", ""])
+        self.assertEqual(session2.calls[0][1], {"names": ["铁块", "白铁块"]})
+        with self.assertRaises(ValueError):
+            client.bag_meta([])
+        bad = ui_remote.RemoteUiClient("http://x", session=_FakeSession({"ok": True}))
+        with self.assertRaises(RuntimeError):
+            bad.bag_meta("铁块")
 
 
 if __name__ == "__main__":
