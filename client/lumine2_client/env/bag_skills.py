@@ -10,6 +10,14 @@ returns a compact client-precomputed summary for the model.
 Merging scrolled screens: each screen's cells are aligned by comparing row
 name signatures with the previous screen (the row shift ``k``), so content
 rows stay stable even when the grid scrolls by fractions of a row.
+
+Live-game scroll calibration (klvf-16, 1920x1080, M5):
+* one SendInput wheel event counts as one notch ≈ 18px of list travel,
+  regardless of its delta -> send one event per notch (``wheel_notches``);
+* row pitch is 175.25px, so 20 notches ≈ 2 rows and consecutive screens always
+  overlap by ~3 rows (name-based row matching needs >= 2 matching rows);
+* scrolling past the end leaves the frame unchanged (clean bottom signal);
+* scrolling up at the top only produces a ~0.3s elastic stretch.
 """
 from __future__ import annotations
 
@@ -19,11 +27,16 @@ from lumine2_client.env.ui_skills import CATEGORY_LABELS, SkillError, SkillResul
 from lumine2_client.env.ui_targeting import frame_change
 
 BAG_CAPABILITIES = ("bag.scan_frame", "bag.meta")
-SCROLL_NOTCHES_DEFAULT = 6
-MAX_SCREENS_DEFAULT = 4
-MAX_SCREENS_CAP = 8
-MAX_SCROLL_ATTEMPTS = 4
-LOW_CONFIDENCE_MIN_SCORE = 0.60
+SCROLL_NOTCHES_DEFAULT = 20
+SCROLL_NOTCHES_MIN = 1
+SCROLL_NOTCHES_MAX = 40
+TOP_SCROLL_NOTCHES = 40
+TOP_SCROLL_ATTEMPTS = 10
+SCROLL_SETTLE_WAIT = 0.65
+MAX_SCREENS_DEFAULT = 16
+MAX_SCREENS_CAP = 24
+MAX_SCROLL_ATTEMPTS = 3
+LOW_CONFIDENCE_MIN_SCORE = 0.50
 
 PAGE_LABELS = {
     "weapon": "武器",
@@ -235,8 +248,13 @@ def _row_names(cells: list[dict]) -> dict[int, dict[int, str]]:
 
 
 def _estimate_row_shift(prev_names: dict[int, dict[int, str]], new_names: dict[int, dict[int, str]],
-                        rows: int) -> int:
-    """Rows scrolled up between two screens (0 = same rows, 1 = shifted one row...)."""
+                        rows: int) -> int | None:
+    """Rows scrolled up between two screens (0 = same rows, 1 = shifted one row...).
+
+    Returns ``None`` when fewer than two named cells overlap: the scroll jumped
+    past the visible overlap (or recognition failed), so the merge cannot be
+    trusted and the scanner stops instead of corrupting row indices.
+    """
     best_k, best_matches, best_compared = 0, 0, 0
     for k in range(0, max(1, rows)):
         matches = compared = 0
@@ -254,7 +272,7 @@ def _estimate_row_shift(prev_names: dict[int, dict[int, str]], new_names: dict[i
         if compared >= 2 and ratio >= 0.75 and matches > best_matches:
             best_k, best_matches, best_compared = k, matches, compared
     if best_matches < 2:
-        return 0
+        return None
     return best_k
 
 
@@ -276,14 +294,20 @@ def _frame_unchanged(before, after) -> bool:
 
 
 def _scroll_to_top(runtime, frame, steps: list[dict], scroll_notches: int):
-    """Wheel up until the grid stops moving so content rows always start from page top."""
-    for attempt in range(MAX_SCROLL_ATTEMPTS):
+    """Wheel up until the list stops moving so content rows always start at row 0.
+
+    Each attempt scrolls by ~4 rows; at the top an up-scroll only produces a
+    short elastic stretch that settles in ~0.3s, so the next capture matches
+    the previous one and the loop stops.
+    """
+    step_notches = max(TOP_SCROLL_NOTCHES, int(scroll_notches) * 2)
+    for attempt in range(TOP_SCROLL_ATTEMPTS):
         runtime._check_deadline()
-        runtime.scroll(int(scroll_notches))
-        runtime.wait(0.45)
+        runtime.scroll(step_notches)
+        runtime.wait(0.5)
         next_frame = runtime.capture()
         unchanged = _frame_unchanged(frame, next_frame)
-        steps.append({"action": "scroll_to_top", "notches": int(scroll_notches),
+        steps.append({"action": "scroll_to_top", "notches": step_notches,
                       "attempt": attempt + 1, "reached_top": bool(unchanged)})
         frame = next_frame
         if unchanged:
@@ -296,10 +320,13 @@ def _scan_bag_page(runtime, page: str, *, mode: str = "auto", max_screens: int =
     """Scan the current bag page across scrolled screens and merge cells by content row."""
     steps = steps if steps is not None else []
     merged: dict[tuple[int, int], dict] = {}
+    count_votes: dict[tuple[int, int], dict[int, int]] = {}
+    count_raws: dict[tuple[int, int, int], str] = {}
     screens_detail: list[dict] = []
     scrolls = 0
+    lost_track = False
 
-    def add_screen(cells: list[dict], new_base: int, screen_index: int, rows_visible: int) -> int:
+    def add_screen(cells: list[dict], new_base: int, screen_index: int) -> int:
         added = 0
         for cell in cells:
             if not isinstance(cell, dict):
@@ -307,6 +334,13 @@ def _scan_bag_page(runtime, page: str, *, mode: str = "auto", max_screens: int =
             row = int(cell.get("row", 0))
             col = int(cell.get("col", 0))
             key = (new_base + row, col)
+            if cell.get("count_ok") and cell.get("count") is not None:
+                votes = count_votes.setdefault(key, {})
+                value = int(cell["count"])
+                votes[value] = votes.get(value, 0) + 1
+                raw = cell.get("count_raw")
+                if raw is not None:
+                    count_raws.setdefault((key[0], key[1], value), str(raw))
             item = dict(cell)
             item["row"] = new_base + row
             item["screen"] = screen_index
@@ -338,13 +372,14 @@ def _scan_bag_page(runtime, page: str, *, mode: str = "auto", max_screens: int =
     # Reset to the top of the page so content row numbering is stable across runs.
     frame = runtime.capture()
     frame = _scroll_to_top(runtime, frame, steps, scroll_notches)
-    # First screen (known grid offset 0).
-    resp = runtime._call_remote("bag_scan_frame", frame, page=page, mode=mode, auto_align=False)
+    screen_frames = [frame]
+    # First screen: auto-align handles small resting offsets of the live grid.
+    resp = runtime._call_remote("bag_scan_frame", frame, page=page, mode=mode, auto_align=True)
     grid = resp.get("grid") if isinstance(resp.get("grid"), dict) else {}
     rows_visible = int(grid.get("rows_visible") or 5)
     columns = int(grid.get("columns") or 8)
     cells = [cell for cell in (resp.get("cells") or []) if isinstance(cell, dict)]
-    add_screen(cells, 0, 0, rows_visible)
+    add_screen(cells, 0, 0)
     screens_detail.append({"screen": 1, "offset_y": grid.get("offset_y"), "cells": len(cells),
                            "row_shift": 0, "new_cells": len(merged)})
     base = 0
@@ -358,19 +393,27 @@ def _scan_bag_page(runtime, page: str, *, mode: str = "auto", max_screens: int =
         runtime._check_deadline()
         runtime.scroll(-int(scroll_notches))
         scrolls += 1
-        runtime.wait(0.55)
+        runtime.wait(SCROLL_SETTLE_WAIT)
         frame = runtime.capture()
         if _frame_unchanged(prev_frame, frame):
             steps.append({"action": "scroll", "notches": -int(scroll_notches), "reason": "reached_bottom"})
             break
+        screen_frames.append(frame)
         resp = runtime._call_remote("bag_scan_frame", frame, page=page, mode=mode, auto_align=True)
         grid = resp.get("grid") if isinstance(resp.get("grid"), dict) else {}
         cells = [cell for cell in (resp.get("cells") or []) if isinstance(cell, dict)]
-        screens += 1
         new_names = _row_names(cells)
         shift = _estimate_row_shift(prev_names, new_names, rows_visible)
+        if shift is None:
+            lost_track = True
+            steps.append({"action": "scroll", "notches": -int(scroll_notches),
+                          "reason": "overlap_lost", "offset_y": grid.get("offset_y")})
+            screens_detail.append({"screen": screens + 1, "offset_y": grid.get("offset_y"),
+                                   "cells": len(cells), "row_shift": None, "new_cells": 0})
+            break
         new_base = base + shift
-        added = add_screen(cells, new_base, screens - 1, rows_visible)
+        screens += 1
+        added = add_screen(cells, new_base, screens - 1)
         screens_detail.append({"screen": screens, "offset_y": grid.get("offset_y"),
                                "cells": len(cells), "row_shift": shift, "new_cells": added})
         steps.append({"action": "scroll", "notches": -int(scroll_notches), "screen": screens,
@@ -385,8 +428,34 @@ def _scan_bag_page(runtime, page: str, *, mode: str = "auto", max_screens: int =
         if shift > 0 and not _last_row_full(cells, rows_visible, columns):
             break
 
-    final_visible = {(base + int(cell.get("row", 0)), int(cell.get("col", 0))) for cell in cells}
+    # Overlapping screens re-read the same cell's stack count; take the majority
+    # vote so a single-screen OCR slip (30 -> 3, 15 -> 5, 1 -> 7) is outvoted.
+    for key, votes in count_votes.items():
+        cell = merged.get(key)
+        if cell is None or len(votes) < 2:
+            continue
+        current = int(cell["count"]) if cell.get("count_ok") and cell.get("count") is not None else None
+        best_count, best_votes = None, -1
+        for value, count in sorted(votes.items(), key=lambda kv: (-kv[1], kv[0])):
+            if count > best_votes:
+                best_count, best_votes = value, count
+        if current is None or best_votes > votes.get(current, 0):
+            cell["count"] = int(best_count)
+            cell["count_ok"] = True
+            raw = count_raws.get((key[0], key[1], int(best_count)))
+            if raw is not None:
+                cell["count_raw"] = raw
+            cell["flags"] = [flag for flag in (cell.get("flags") or []) if flag != "count_unreadable"]
+            cell.pop("count_reason", None)
     merged_cells = [merged[key] for key in sorted(merged)]
+    row_indices = sorted({int(cell.get("row", 0)) for cell in merged_cells})
+    gap_rows = []
+    if row_indices:
+        present = set(row_indices)
+        gap_rows = [row for row in range(row_indices[-1] + 1) if row not in present]
+        if gap_rows:
+            lost_track = True
+    final_visible = {(base + int(cell.get("row", 0)), int(cell.get("col", 0))) for cell in cells}
     return {
         "cells": merged_cells,
         "grid": grid,
@@ -394,7 +463,10 @@ def _scan_bag_page(runtime, page: str, *, mode: str = "auto", max_screens: int =
         "scrolls": scrolls,
         "screens_detail": screens_detail,
         "final_frame": frame,
+        "screen_frames": screen_frames,
         "final_visible": final_visible,
+        "lost_track": bool(lost_track),
+        "gap_rows": gap_rows[:8],
     }
 
 
@@ -408,11 +480,13 @@ def _lookup_meta(runtime, target: str) -> dict | None:
 
 def _aggregate_items(cells: list[dict]) -> dict:
     buckets: dict[str, dict] = {}
-    named_cells = count_ok_cells = low_confidence = 0
+    named_cells = count_ok_cells = low_confidence = unnamed_count = 0
     for cell in cells:
         name = cell.get("name")
         if not name:
             low_confidence += 1
+            if cell.get("count_ok") and cell.get("count") is not None:
+                unnamed_count += int(cell["count"])
             continue
         named_cells += 1
         entry = buckets.setdefault(name, {"name": name, "count": 0, "cells": 0,
@@ -433,13 +507,15 @@ def _aggregate_items(cells: list[dict]) -> dict:
             "unreadable": entry["unreadable"],
         })
     items.sort(key=lambda item: (-(item["count"] if item["count"] is not None else -1), item["name"]))
-    total_readable = sum(item["count"] for item in items if item["count"] is not None)
+    total_readable = (sum(item["count"] for item in items if item["count"] is not None)
+                      + unnamed_count)
     return {
         "cells": len(cells),
         "named_cells": named_cells,
         "count_ok_cells": count_ok_cells,
         "unreadable_counts": named_cells - count_ok_cells,
         "low_confidence": low_confidence,
+        "unnamed_count": unnamed_count,
         "items": items,
         "total_readable": total_readable,
     }
@@ -454,8 +530,37 @@ def _scan_summary_text(label: str, agg: dict, page_total_cells: int) -> str:
     if agg["unreadable_counts"]:
         parts.append(f"{agg['unreadable_counts']} 格数量被遮挡未读出")
     if agg["low_confidence"]:
-        parts.append(f"{agg['low_confidence']} 格名称置信度低")
+        extra = f"（其中未命名格数量 {agg['unnamed_count']} 已计入合计）" if agg.get("unnamed_count") else ""
+        parts.append(f"{agg['low_confidence']} 格名称置信度低{extra}")
     return "；".join(parts)
+
+
+def _cell_key(cell: dict) -> tuple[int, int]:
+    return int(cell.get("row", 0)), int(cell.get("col", 0))
+
+
+def _goto_cell_screen(runtime, scan: dict, cell: dict, scroll_notches: int,
+                      current_screen: int, steps: list[dict]):
+    """Bring the screen that showed ``cell`` into view; return (frame, screen_index).
+
+    Low-confidence cells can live on any scanned screen.  From the current
+    screen we either stay (same screen) or scroll to the top and down again by
+    ``screen_index`` steps so the cell's recorded bbox is valid for clicking.
+    """
+    target = int(cell.get("screen", current_screen))
+    if target == current_screen:
+        return runtime.capture(), current_screen
+    frame = runtime.capture()
+    frame = _scroll_to_top(runtime, frame, steps, scroll_notches)
+    for _ in range(target):
+        runtime._check_deadline()
+        runtime.scroll(-int(scroll_notches))
+        runtime.wait(SCROLL_SETTLE_WAIT)
+        frame = runtime.capture()
+    steps.append({"action": "revisit_screen", "screen": target + 1,
+                  "row": int(cell.get("row", 0)), "col": int(cell.get("col", 0))})
+    runtime.wait(0.25)
+    return runtime.capture(), target
 
 
 def _detail_verify(runtime, frame, frame_size, cell: dict, canonical: str, steps: list[dict]) -> bool:
@@ -540,7 +645,8 @@ def _bag_scan(runtime, tool: str, args: dict) -> SkillResult:
     mode = str(args.get("mode") or "auto")
     max_screens = _arg_int(args, "max_screens", _arg_int(args, "max_pages", MAX_SCREENS_DEFAULT, 1, MAX_SCREENS_CAP),
                            1, MAX_SCREENS_CAP)
-    scroll_notches = _arg_int(args, "scroll_notches", SCROLL_NOTCHES_DEFAULT, 1, 12)
+    scroll_notches = _arg_int(args, "scroll_notches", SCROLL_NOTCHES_DEFAULT,
+                              SCROLL_NOTCHES_MIN, SCROLL_NOTCHES_MAX)
     if runtime.dry_run:
         return _dry_run_preview(runtime, tool, page, {"max_screens": max_screens})
     steps: list[dict] = []
@@ -576,6 +682,15 @@ def _bag_scan(runtime, tool: str, args: dict) -> SkillResult:
     }
     if len(agg["items"]) > 40:
         data["items_truncated"] = len(agg["items"]) - 40
+    if scan.get("lost_track"):
+        data["screens_detail"] = scan.get("screens_detail")
+        data["gap_rows"] = scan.get("gap_rows")
+        return SkillResult(
+            False, tool,
+            f"{summary}；但滚动到第 {scan['screens']} 屏时失去行对齐（可能漏扫），结果不完整",
+            error="scroll_lost_track", data=data,
+            next_hints=["减小 scroll_notches（如 10）后重试，或直接分页核对"],
+        )
     return SkillResult(True, tool, summary, data=data)
 
 
@@ -588,9 +703,10 @@ def _bag_count(runtime, tool: str, args: dict) -> SkillResult:
         return SkillResult(False, tool, "缺少目标物品名 target", error="missing_target",
                            next_hints=['调用示例：<ui_call name="bag.count">{"target":"铁块"}</ui_call>'])
     mode = str(args.get("mode") or "auto")
-    max_screens = _arg_int(args, "max_screens", _arg_int(args, "max_pages", 6, 1, MAX_SCREENS_CAP),
+    max_screens = _arg_int(args, "max_screens", _arg_int(args, "max_pages", MAX_SCREENS_DEFAULT, 1, MAX_SCREENS_CAP),
                            1, MAX_SCREENS_CAP)
-    scroll_notches = _arg_int(args, "scroll_notches", SCROLL_NOTCHES_DEFAULT, 1, 12)
+    scroll_notches = _arg_int(args, "scroll_notches", SCROLL_NOTCHES_DEFAULT,
+                              SCROLL_NOTCHES_MIN, SCROLL_NOTCHES_MAX)
     verify = bool(args.get("verify_low_confidence", True))
     steps: list[dict] = []
     try:
@@ -611,16 +727,26 @@ def _bag_count(runtime, tool: str, args: dict) -> SkillResult:
         _hover_grid(runtime, frame, obs)
         scan = _scan_bag_page(runtime, page, mode=mode, max_screens=max_screens,
                               scroll_notches=scroll_notches, steps=steps)
+        if scan.get("lost_track"):
+            return SkillResult(
+                False, tool,
+                f"扫描{label}页时在第 {scan['screens']} 屏失去行对齐（可能漏扫），未给出结果",
+                error="scroll_lost_track",
+                data={"target": target, "matched_name": canonical, "page": page, "page_label": label,
+                      "screens": scan["screens"], "scanned_cells": len(scan["cells"]),
+                      "gap_rows": scan.get("gap_rows"), "steps": steps},
+                next_hints=["减小 scroll_notches（如 10）后重试，或先用 bag.scan 查看该页全部物品"],
+            )
         cells = scan["cells"]
-        frame_size = runtime._frame_size(scan["final_frame"])
         matched, low_candidates = _candidate_cells(cells, canonical, verify=verify)
         checks = 0
+        current_screen = scan["screens"] - 1
         for cell in low_candidates:
-            key = (int(cell.get("row", 0)), int(cell.get("col", 0)))
-            if key not in scan["final_visible"]:
-                continue
+            verify_frame, current_screen = _goto_cell_screen(
+                runtime, scan, cell, scroll_notches, current_screen, steps)
+            frame_size = runtime._frame_size(verify_frame)
             checks += 1
-            if _detail_verify(runtime, scan["final_frame"], frame_size, cell, canonical, steps):
+            if _detail_verify(runtime, verify_frame, frame_size, cell, canonical, steps):
                 verified = dict(cell)
                 verified["name"] = canonical
                 verified["flags"] = [flag for flag in (cell.get("flags") or []) if flag != "low_confidence"]
@@ -680,9 +806,10 @@ def _bag_find(runtime, tool: str, args: dict) -> SkillResult:
         return SkillResult(False, tool, "缺少目标物品名 target", error="missing_target",
                            next_hints=['调用示例：<ui_call name="bag.find">{"target":"北陆弓原胚"}</ui_call>'])
     mode = str(args.get("mode") or "auto")
-    max_screens = _arg_int(args, "max_screens", _arg_int(args, "max_pages", 6, 1, MAX_SCREENS_CAP),
+    max_screens = _arg_int(args, "max_screens", _arg_int(args, "max_pages", MAX_SCREENS_DEFAULT, 1, MAX_SCREENS_CAP),
                            1, MAX_SCREENS_CAP)
-    scroll_notches = _arg_int(args, "scroll_notches", SCROLL_NOTCHES_DEFAULT, 1, 12)
+    scroll_notches = _arg_int(args, "scroll_notches", SCROLL_NOTCHES_DEFAULT,
+                              SCROLL_NOTCHES_MIN, SCROLL_NOTCHES_MAX)
     click = bool(args.get("click", False))
     verify = bool(args.get("verify_low_confidence", True))
     if runtime.dry_run:
@@ -707,16 +834,26 @@ def _bag_find(runtime, tool: str, args: dict) -> SkillResult:
         _hover_grid(runtime, frame, obs)
         scan = _scan_bag_page(runtime, page, mode=mode, max_screens=max_screens,
                               scroll_notches=scroll_notches, steps=steps)
+        if scan.get("lost_track"):
+            return SkillResult(
+                False, tool,
+                f"扫描{label}页时在第 {scan['screens']} 屏失去行对齐（可能漏扫），未给出结果",
+                error="scroll_lost_track",
+                data={"target": target, "matched_name": canonical, "page": page, "page_label": label,
+                      "screens": scan["screens"], "scanned_cells": len(scan["cells"]),
+                      "gap_rows": scan.get("gap_rows"), "steps": steps},
+                next_hints=["减小 scroll_notches（如 10）后重试，或先用 bag.scan 查看该页全部物品"],
+            )
         cells = scan["cells"]
-        frame_size = runtime._frame_size(scan["final_frame"])
         matched, low_candidates = _candidate_cells(cells, canonical, verify=verify)
         checks = 0
+        current_screen = scan["screens"] - 1
         for cell in low_candidates:
-            key = (int(cell.get("row", 0)), int(cell.get("col", 0)))
-            if key not in scan["final_visible"]:
-                continue
+            verify_frame, current_screen = _goto_cell_screen(
+                runtime, scan, cell, scroll_notches, current_screen, steps)
+            frame_size = runtime._frame_size(verify_frame)
             checks += 1
-            if _detail_verify(runtime, scan["final_frame"], frame_size, cell, canonical, steps):
+            if _detail_verify(runtime, verify_frame, frame_size, cell, canonical, steps):
                 verified = dict(cell)
                 verified["name"] = canonical
                 matched.append(verified)
@@ -751,12 +888,14 @@ def _bag_find(runtime, tool: str, args: dict) -> SkillResult:
         "low_confidence_checks": checks,
     }
     if click:
-        key = (int(first.get("row", 0)), int(first.get("col", 0)))
-        if key in scan["final_visible"]:
+        try:
+            click_frame, current_screen = _goto_cell_screen(
+                runtime, scan, first, scroll_notches, current_screen, steps)
+            frame_size = runtime._frame_size(click_frame)
             bbox = first.get("bbox") or [0, 0, 0, 0]
             point = [int((bbox[0] + bbox[2]) // 2), int((bbox[1] + bbox[3]) // 2)]
             steps.append({"action": "click_cell_detail", "point": point})
-            runtime.click_point(point, frame_size=frame_size, bbox=bbox, reference=scan["final_frame"])
+            runtime.click_point(point, frame_size=frame_size, bbox=bbox, reference=click_frame)
             runtime.wait(0.6)
             frame2 = runtime.capture()
             obs2 = runtime.observe(frame2, want=("state", "texts"))
@@ -769,10 +908,10 @@ def _bag_find(runtime, tool: str, args: dict) -> SkillResult:
             data["clicked"] = True
             data["detail_texts"] = texts[:8]
             summary += "；已打开详情"
-        else:
+        except SkillError as exc:
             data["clicked"] = False
-            data["click_reason"] = "not_on_current_screen"
-            summary += "；目标不在当前屏，未点击详情"
+            data["click_reason"] = exc.code
+            summary += "；未能打开详情"
     return SkillResult(True, tool, summary, data=data)
 
 

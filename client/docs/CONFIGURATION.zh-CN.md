@@ -276,7 +276,7 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 
 **回滚**：删除或设置 `LUMINE_UI_TOOLS=0` 即完全回到旧模式（`<ui_click>/<ui_look>` + `/ui/locate`）；无需改动代码或提示词。旧版 sidecar 缺少新接口时客户端会自动打印 `[ui_tools] disabled: sidecar lacks ...` 并降级，不会中断运行。
 
-**当前限制**：`map.teleport` 只处理当前地图视野内的锚点（阶段三再补缩放/拖拽寻址）；右侧面板 OCR 单次约 2–7s，默认技能超时 90s、单次 sidecar 请求 45s；候选按离屏幕中心距离排序且默认只核对前 8 个（`args.max_candidates` 可调，上限 24），排在后面的可见锚点可能被漏掉；玩家正站在目标锚点上时蓝色位置箭头会遮住该锚点图标导致找不到；模板素材仅本地导入、不入库。
+**当前限制**：`map.teleport` 只处理当前地图视野内的锚点（阶段三再补缩放/拖拽寻址）；右侧面板 OCR 单次约 2–7s，默认技能超时 120s（阶段二背包低置信校验路径实测约 72s，故由 90s 上调）、单次 sidecar 请求 45s；候选按离屏幕中心距离排序且默认只核对前 8 个（`args.max_candidates` 可调，上限 24），排在后面的可见锚点可能被漏掉；玩家正站在目标锚点上时蓝色位置箭头会遮住该锚点图标导致找不到；模板素材仅本地导入、不入库。
 
 ### F.1 阶段二模型资源（`onnxruntime`，可选）
 
@@ -305,12 +305,12 @@ server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check 
 
 | 工具 | 参数 | 行为与返回 |
 | --- | --- | --- |
-| `bag.scan` | `page`（材料/武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设，默认材料）、`mode`(auto)、`max_screens`(4, ≤8)、`scroll_notches`(6, 1–12) | 从主界面/其它界面自动打开背包并切到目标页签（点击 `bag_<page>_unchecked` 模板）→ 光标移到网格 → 回滚到顶部 → 逐屏扫描并合并重叠行 → 返回预计算汇总 `summary`（如 `材料页共 40 格（40 种）；可读数量合计 2115 个；数量最多：铁块 1047、白铁块 537、水晶块 101、蒲公英籽 76；8 格数量被遮挡未读出`）与 `data.items`（按数量降序，`count` 可读合计或 null、`unreadable` 未读格数）；`data` 不附逐格长列表 |
-| `bag.count` | `target`（物品名/别名）、可选 `page`、`verify_low_confidence`(true) | 查 `/bag/meta` 定位背包页（「白铁」等内置简称可映射到白铁块；未收录且未给 `page` → `item_not_in_metadata`）；只扫该页并把所有同名格数量相加（跨屏重叠只算一次）；低置信格（候选含目标且分数≥0.60）点击后 OCR 详情文字确认（需规范化完全相等或相似度≥0.85，避免「铁块」被「白铁块」误确认）；返回 `材料页：铁块 × 1047，第 2 行第 7 列`；目标存在但数量被遮挡 → `error="count_unreadable"`（不猜数字）；找不到 → `error="item_not_found"` 并附扫描范围 |
-| `bag.find` | `target`、可选 `page`、`click`(false，打开详情)、`verify_low_confidence` | 返回 `「北陆弓原胚」在材料页第 1 行第 3 列，数量 3` 与 `data.cells[{row,col(1 基),count,count_ok,score,bbox}]`；`click=true` 且目标在当前屏时点击打开详情并把详情 OCR 文本放入 `data.detail_texts`，否则 `clicked:false, click_reason:"not_on_current_screen"` |
+| `bag.scan` | `page`（材料/武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设，默认材料）、`mode`(auto)、`max_screens`(16, ≤24)、`scroll_notches`(20, 1–40；真实游戏 1 格 ≈ 18px，20 格 ≈ 2 行) | 从主界面/其它界面自动打开背包并切到目标页签（点击 `bag_<page>_unchecked` 模板）→ 光标移到网格 → 回滚到顶部（每步 40 格直到帧不变）→ 逐屏扫描并合并重叠行（按名称测行移位，失配返回 `error="scroll_lost_track"`；同一格多屏读数多数投票）→ 返回预计算汇总 `summary`（真实材料页 26 行示例：`材料页共 206 格（206 种）；可读数量合计 11068 个；数量最多：铁块 1077、白铁块 430、兽肉 315、竹节 269`）与 `data.items`（最多 40 项，按数量降序，`count` 可读合计或 null、`unreadable` 未读格数；`named/low_confidence/unnamed_count/screens/scrolls`）；`data` 不附逐格长列表 |
+| `bag.count` | `target`（物品名/别名）、可选 `page`、`verify_low_confidence`(true) | 查 `/bag/meta` 定位背包页（「白铁」等内置简称可映射到白铁块；未收录且未给 `page` → `item_not_in_metadata`）；只扫该页并把所有同名格数量相加（跨屏重叠只算一次，多屏读数多数投票）；低置信格（候选含目标且分数≥0.50）自动导航回该格所在屏（回顶后下滚对应屏数）点击后 OCR 详情文字确认（需规范化完全相等或相似度≥0.85，避免「铁块」被「白铁块」误确认）再 ESC 关闭详情；返回 `材料页：铁块 × 1077，第 2 行第 7 列`；目标存在但数量被遮挡/不可读（如武器无堆叠数）→ `error="count_unreadable"`（不猜数字）；找不到 → `error="item_not_found"` 并附扫描范围 |
+| `bag.find` | `target`、可选 `page`、`click`(false，打开详情)、`verify_low_confidence` | 返回 `「北陆弓原胚」在材料页第 1 行第 3 列，数量 3` 与 `data.cells[{row,col(1 基),count,count_ok,score,bbox}]`；`click=true` 会先导航到目标所在屏（无论目标在第几屏）再点击打开详情并把详情 OCR 文本放入 `data.detail_texts` |
 
 启动指令示例：“背包里铁块有多少”（→ `bag.count`）、“统计背包材料”（→ `bag.scan`）、“北陆弓原胚在背包哪里”（→ `bag.find`）；思考链中也可输出 `<ui_call name="bag.count">{"target":"铁块"}</ui_call>`。结果按与阶段一相同的 `<tool_result>` 格式回灌（技能轮动作丢弃、不触发 action-only 刷新）。
 
 **回滚/降级**：`LUMINE_UI_TOOLS=0` 或 `LUMINE_UI_DRY_RUN=1`（零输入演练）；模型缺失时 `/bag/*` 返回 503、客户端技能得到明确错误；`bag.scan`/`count`/`find` 失败均返回结构化 `error` 与 `next_hints`，不会崩溃或误注入。
 
-**当前限制**：真实游戏滚轮步长未标定（`scroll_notches` 默认 6，若一次滚动跨过多行导致合并漏行，改小该值或减小 `max_screens` 重试；M5 远程实测后再固化默认值）；回滚到顶部与逐屏扫描使首次 `bag.scan` 约 1s/屏 + 每屏对齐约 0.7s（仅 `offset_y` 未知时）；单次只扫一个页签，跨页物品需多次调用；`mode=grid` 备选仅实验（约 30/40）；`/bag/scan_frame` 的 `mode=wiki` 未实现；背包详情校验依赖全屏 OCR（`want=["state","texts"]`），仅在低置信格或 `click=true` 时触发。
+**当前限制（M5 实测后更新）**：klvf-16 实测 `bag.scan` 材料页 26 行 / 206 格约 39–44s（12 屏 × 约 2.3s 扫描 + 每屏 0.65s 等待 + 滚动）；带低置信详情校验的 `bag.count` 最长约 72s（先扫全页，再回顶/下滚到目标屏点击 OCR），需在默认 120s 技能超时内；`scroll_notches` 与滚轮标定相关（当前版本 1080p 下 1 格 ≈ 18px），改分辨率/滚轮设置后需重新标定；只被单屏看到的格子（如最后一屏新增行）无多屏投票冗余，数量仍可能误读；`max_screens` 默认 16 可覆盖约 40 行（~320 件），更多物品的页需调大；单次只扫一个页签，跨页物品需多次调用；武器/圣遗物页无堆叠数字会返回 `count_unreadable`；`mode=grid` 备选仅实验（约 30/40）；`/bag/scan_frame` 的 `mode=wiki` 未实现；背包详情校验依赖全屏 OCR（`want=["state","texts"]`），仅在低置信格或 `click=true` 时触发。

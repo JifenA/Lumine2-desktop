@@ -435,11 +435,15 @@ def align_offset_y(frame, recognizer: ItemIconRecognizer, page: str = "material"
                    grid_override: dict | None = None) -> float:
     """Estimate the vertical grid shift (reference px) after a bag scroll.
 
-    Coarse scan over [-104, +40] step 8 then refine around the best candidate
-    with step 2, scoring icon recognizer confidence on sampled cells.
+    Coarse scan over [-124, +60] step 8 then refine around the best candidate
+    with step 2, scoring icon recognizer confidence on sampled cells.  The
+    range is wider than one row pitch (175.25px) so accumulated scroll drift on
+    long bag pages always has a valid alignment candidate inside it (M5 live
+    scan of a 26-row materials page drifted to offset -99.5 and keeps going on
+    longer pages).
     """
     coarse_best = (None, -1e9)
-    for dy in range(-104, 41, 8):
+    for dy in range(-124, 61, 8):
         score = _score_offset(frame, recognizer, page, float(dy), grid_override)
         if score > coarse_best[1]:
             coarse_best = (float(dy), score)

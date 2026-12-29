@@ -362,7 +362,8 @@ class BagScanSkillTests(unittest.TestCase):
         self.assertIn(f"可读数量合计 {sum(expected.values())} 个", result.summary)
         self.assertIn("铁块 1047", result.summary)
         self.assertEqual(remote.scan_calls[0]["page"], "material")
-        self.assertFalse(remote.scan_calls[0]["auto_align"])
+        # First screen is auto-aligned too: the live grid rests a few pixels off.
+        self.assertTrue(remote.scan_calls[0]["auto_align"])
         self.assertEqual(remote.scan_calls[0]["mode"], "auto")
 
     def test_scan_marks_unreadable_counts(self):
@@ -456,8 +457,8 @@ class BagScanSkillTests(unittest.TestCase):
         self.assertEqual(result.data["total_count"], sum(expected.values()))
         self.assertIn(f"材料页共 58 格（58 种）", result.summary)
         self.assertIn(f"可读数量合计 {sum(expected.values())} 个", result.summary)
-        self.assertEqual(game.scrolls[0], 6)  # reset-to-top probe
-        self.assertEqual([value for value in game.scrolls if value < 0], [-6])
+        self.assertEqual(game.scrolls[0], 40)  # reset-to-top jump (~4 rows)
+        self.assertEqual([value for value in game.scrolls if value < 0], [-20])
         self.assertTrue(remote.scan_calls[1]["auto_align"])
 
     def test_scan_dry_run_injects_no_input(self):
@@ -491,6 +492,68 @@ class BagScanSkillTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "unsupported_capability")
         self.assertIn("sidecar", result.summary)
+
+    def test_scan_majority_votes_counts_across_overlapping_screens(self):
+        names = [[f"物品{r + 1:02d}{c + 1:02d}" for c in range(8)] for r in range(9)]
+        counts = {(r, c): (r + 1) * 10 + c for r in range(9) for c in range(8)}
+
+        def screen_for(base):
+            cells = [cell(r, c, names[base + r][c], counts[(base + r, c)])
+                     for r in range(5) for c in range(8)]
+            return make_screen(cells, -175.25 * base)
+
+        pages = [screen_for(0), screen_for(2), screen_for(4)]
+        # Content row 4 appears on all three screens; inject OCR slips on two of them.
+        pages[0]["cells"][4 * 8 + 0]["count"] = 3      # misread of 50
+        pages[1]["cells"][2 * 8 + 0]["count"] = 50     # correct
+        pages[2]["cells"][0 * 8 + 0]["count"] = 50     # correct -> majority 50
+        pages[0]["cells"][4 * 8 + 1]["count"] = 51     # correct
+        pages[1]["cells"][2 * 8 + 1]["count"] = 5      # misread of 51
+        pages[2]["cells"][0 * 8 + 1]["count"] = 51     # correct -> majority 51
+        game, remote, runtime = make_bag_runtime(self, "bag", pages={"material": pages})
+        result = runtime.run(SkillCall("bag.scan", {"page": "material"}, "ui_call"))
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(result.data["screens"], 3)
+        self.assertEqual(result.data["cells"], 72)
+        self.assertEqual(result.data["total_count"], sum(counts.values()))
+
+    def test_scan_includes_readable_unnamed_cell_in_total(self):
+        screen, expected = grid_page(prefix_rows=2, prefix="材料")
+        screen["cells"][3] = cell(0, 3, None, 88, score=0.56,
+                                  candidates=[{"name": "月落银", "score": 0.56}],
+                                  flags=["low_confidence"])
+        removed = expected.pop("材料0104")
+        game, remote, runtime = make_bag_runtime(self, "bag", pages={"material": [screen]})
+        result = runtime.run(SkillCall("bag.scan", {"page": "material"}, "ui_call"))
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(result.data["named"], 15)
+        self.assertEqual(result.data["low_confidence"], 1)
+        self.assertEqual(result.data["cells"], 16)
+        # The readable 88 belongs to the unnamed cell and stays in the total.
+        self.assertEqual(result.data["total_count"], sum(expected.values()) + 88)
+        self.assertIn("1 格名称置信度低（其中未命名格数量 88 已计入合计）", result.summary)
+
+    def test_row_shift_helper_returns_none_without_overlap(self):
+        from lumine2_client.env.bag_skills import _estimate_row_shift
+        base = {r: {c: f"A{r}{c}" for c in range(8)} for r in range(5)}
+        self.assertEqual(_estimate_row_shift(base, dict(base), 5), 0)
+        shifted = {r: dict(base[r + 1]) for r in range(4)}
+        self.assertEqual(_estimate_row_shift(base, shifted, 5), 1)
+        disjoint = {r: {c: f"Z{r}{c}" for c in range(8)} for r in range(5)}
+        self.assertIsNone(_estimate_row_shift(base, disjoint, 5))
+
+    def test_scan_flags_continuity_loss_instead_of_corrupting_rows(self):
+        first, _ = grid_page(prefix_rows=5, prefix="甲")
+        second, _ = grid_page(prefix_rows=5, prefix="乙")  # no shared names at all
+        game, remote, runtime = make_bag_runtime(
+            self, "bag", pages={"material": [make_screen(first["cells"], 0.0),
+                                              make_screen(second["cells"], -350.0)]})
+        result = runtime.run(SkillCall("bag.scan", {"page": "material"}, "ui_call"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "scroll_lost_track")
+        self.assertIn("失去行对齐", result.summary)
+        self.assertEqual(result.data["screens"], 1)
+        self.assertEqual(result.data["cells"], 40)
 
 
 class BagCountSkillTests(unittest.TestCase):
@@ -549,6 +612,27 @@ class BagCountSkillTests(unittest.TestCase):
         self.assertEqual(result2.data["count"], 52)
         self.assertEqual(result2.data["cells"][0]["row"], 5)
         self.assertEqual(result2.data["cells"][0]["col"], 3)
+
+    def test_count_verifies_low_confidence_cell_on_earlier_screen(self):
+        pages, _ = overlap_pages()
+        target = "物品0201"  # content row 2 col 1: only on screen 0
+        pages[0]["cells"][1 * 8 + 0] = cell(
+            1, 0, None, 90, score=0.58,
+            candidates=[{"name": target, "score": 0.58}],
+            flags=["low_confidence"],
+        )
+        game, remote, runtime = make_bag_runtime(
+            self, "bag", pages={"material": pages},
+            meta={target: {"matched_name": target, "page": "material", "page_label": "材料"}},
+            detail_texts={(1, 0): [target, "材料"]},
+        )
+        result = runtime.run(SkillCall("bag.count", {"target": target}, "intent"))
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(result.data["count"], 90)
+        self.assertEqual(result.data["low_confidence_checks"], 1)
+        self.assertIn(("esc", True), game.keys)
+        # The scan ended on screen 2; verification scrolled back to screen 1.
+        self.assertIn(40, game.scrolls)
 
     def test_count_unknown_item_without_page_returns_metadata_error(self):
         game, remote, runtime = make_bag_runtime(self, "main", pages={}, meta={})
@@ -668,6 +752,21 @@ class BagFindSkillTests(unittest.TestCase):
         x0, y0, x1, y1 = self.target_cell["bbox"]
         self.assertIn(((x0 + x1) // 2, (y0 + y1) // 2), game.clicks)
         self.assertTrue(game.detail_open)
+
+    def test_find_click_on_earlier_screen_navigates_back(self):
+        pages, _ = overlap_pages()
+        target = "物品0201"
+        pages[0]["cells"][1 * 8 + 0] = cell(1, 0, target, 3)
+        game, remote, runtime = make_bag_runtime(
+            self, "bag", pages={"material": pages},
+            meta={target: {"matched_name": target, "page": "material", "page_label": "材料"}},
+            detail_texts={(1, 0): [target, "材料"]},
+        )
+        result = runtime.run(SkillCall("bag.find", {"target": target, "click": True}, "intent"))
+        self.assertTrue(result.ok, result.summary)
+        self.assertTrue(result.data["clicked"])
+        self.assertIn(target, result.data["detail_texts"])
+        self.assertIn(40, game.scrolls)
 
     def test_find_not_found(self):
         game, remote, runtime = make_bag_runtime(

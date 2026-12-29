@@ -57,6 +57,7 @@
 import ctypes
 from ctypes import wintypes
 import sys
+import time
 
 user32 = ctypes.windll.user32
 
@@ -320,6 +321,26 @@ def move_mouse(dx, dy):
 
 def scroll(clicks):
     return _send_mouse(0, 0, clicks * WHEEL_DELTA, MOUSEEVENTF_WHEEL)
+
+
+def wheel_notches(clicks, interval=0.012):
+    """Send ``abs(clicks)`` separate one-notch wheel events (signed).
+
+    Genshin (via Windows input) treats one wheel event as a single notch no
+    matter how large its delta is: a single event with delta ``n * 120`` moves
+    the bag list only ~18px.  Sending ``abs(clicks)`` events with a ~12ms gap
+    accumulates ~18px per notch, which is what the bag scanner relies on.
+    """
+    count = int(clicks)
+    if count == 0:
+        return True
+    step = WHEEL_DELTA if count > 0 else -WHEEL_DELTA
+    for index in range(abs(count)):
+        if not _send_mouse(0, 0, step, MOUSEEVENTF_WHEEL):
+            return False
+        if interval and interval > 0 and index + 1 < abs(count):
+            time.sleep(float(interval))
+    return True
 
 
 DWMWA_EXTENDED_FRAME_BOUNDS = 9

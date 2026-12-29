@@ -339,7 +339,7 @@ verification: ok
 - 网格几何：`CALIBRATED_GRID`（x0=117, sx=146.3, w=124; y0=120, sy=175.25, card h=153；8 列×5 行，按 `frame_w/1920` 缩放）；圣遗物页 y+52；`artifact_salvage/crafting/party_setup_characters` 用 ROI 均分兜底（geometry=`roi`）。`enumerate_cells` 跳过超出画面边界的格子，支持 `offset_y` 与 `grid_override`。
 - 数量识别（`GridItemCountRecognizer` 移植）：`cell[h*128//153:h*150//153, w*5//125:w*120//125]` → 放大 3× → HSV `inRange((0,0,0),(180,140,210))` → 外轮廓 boundingRect 过滤（宽>1、高≥12、面积≥20、底边≥55%）→ 合并紧裁 → 反色 → 等比缩到高 48（最近邻）→ 画布上下 6px、左右 24px 白边 → RapidOCR 仅识别（`use_det=False, use_cls=False, use_rec=True`，`PerceptionEngine.ocr_rec_only`）→ 全角转半角后严格纯数字解析；单窄连通域（宽高比≤0.45）强制判 1（`NARROW_ONE`）；单连通域 OCR 为 "1" 且宽高比≥0.65 判 7（`WIDE_SEVEN`）；失败返回 count=-2 并在 cell 标 `count_ok:false / count=None / count_reason`，**不编造数字**。
 - 空位：图标区灰度标准差 <8（及 item 模式原始相似度<0.5）判为空位跳过，不进入 cells；`summary.skipped_empty` 计数。
-- 自动网格对齐 `align_offset_y`：粗扫 dy∈[-104,40] 步长 8 + 细扫步长 2，采样 3×3 格，用「图标识别置信度 + 数量条掩膜结构分（digits 掩膜占比/高度）」打分，取最高分平台中心（例如滚动帧平台 -42..-32 → -37）。仅当请求 `auto_align=true` 且未给 `offset_y` 时运行（耗时约 0.7s）。
+- 自动网格对齐 `align_offset_y`：粗扫 dy∈[-124,60] 步长 8 + 细扫步长 2（M5 实测后由 [-104,40] 扩宽，覆盖整行节距 175.25px），采样 3×3 格，用「图标识别置信度 + 数量条掩膜结构分（digits 掩膜占比/高度）」打分，取最高分平台中心（例如滚动帧平台 -42..-32 → -37）。仅当请求 `auto_align=true` 且未给 `offset_y` 时运行（耗时约 0.7s）。
 - 接口（`ui_service.py`，`SERVICE_VERSION=4`，capabilities 增 `bag.scan_frame / bag.meta / bag.recognize_icon`；`/health` 增 `bag: {recognizer_mode, models_loaded}`）：
   - `POST /bag/scan_frame`：`{"image", "page"="材料"|"material"|..., "mode"="auto|item|grid", "offset_y"?, "auto_align"?, "include_debug"?, "grid"?}` → `{ok, frame_size, page, page_label, grid{columns, rows_visible, geometry, roi, offset_y, offset_auto, sy, ...}, cells[{row,col,bbox,name,score,recognizer,candidates,quality_level,is_relic,count,count_raw,count_ok,count_reason?,flags}], summary{cells,named_cells,count_ok_cells,low_confidence,unreadable_counts,skipped_empty}, ms{geometry,icons,counts,total}, recognizer}`；未知页/非法 mode/offset 400；无模型 503 `models_unavailable`。
   - `POST /bag/meta`：`{"names":[...]}`（≤64）→ `{ok, count, items[{name, found, matched_name, page, page_label, sort_order, aliases, is_ambiguous, quality_level, is_relic}]}`；无模型 503。
@@ -357,7 +357,7 @@ verification: ok
   - `bag.scan` 流程：校验 sidecar capabilities（缺失 → `unsupported_capability`）→ `_ensure_bag_page`（不在背包：主界面按 B，其它界面先 `ui.return_main` 再按 B；当前页不符：`find_template_plan(frame, "bag_<page>_unchecked")` 点击并重查 `bag_page`，失败重试 1 次，仍失败 `page_switch_failed`）→ `_hover_grid`（光标移到画面 (0.33w, 0.52h) 网格中部）→ `_scroll_to_top`（向上滚轮直到帧不变，保证多次调用间内容行号从页首计）→ 首屏 `auto_align=false` 扫描 → 若最后一行满列（可能还有内容）则向下滚 `scroll_notches`（默认 6）再截帧；帧无变化视为到底；否则 `auto_align=true` 扫描 → 行合并：用相邻两屏的「按列名称签名」做重叠匹配估计上移行数 k（matched/compared ≥0.75 且匹配≥2，取匹配最多者），内容行号 = base + k + 屏内行；重叠行只更新此前缺失的名称/数量（第 5 行遮罩数量在滚动后被补读）与 bbox，不重复计数；新增行追加；最多 `max_screens`（默认 4，可调上限 8）与连续 4 次无新增行即止。
   - 汇总完全在客户端预计算：`items[{name, count(可读合计，全不可读为 null), cells, unreadable}]` 按可读数量降序，`total_count` 只计可读格；summary 示例（真实 bag_frame 单屏）：**`材料页共 40 格（40 种）；可读数量合计 2115 个；数量最多：铁块 1047、白铁块 537、水晶块 101、蒲公英籽 76；8 格数量被遮挡未读出`**；滚动补读后（scroll_down2 数据）为「材料页 40 格、40 种、可读 2389 个」口径（真实 M5 待验）。`data.items` 最多 40 项并给出 `items_truncated`，`data` 不含逐格长列表以适配 `tool_result` 长度上限。
   - 意图路由（`ui_intent.py`）：`统计/扫描/清点/盘点…背包` → `bag.scan`（带页名则透传 page）；`背包里X有多少 / X有几个 / 查X的数量 / X数量` → `bag.count`；`X在背包哪里 / 找一下背包里的X / 背包里找X` → `bag.find`；`UI_TOOL_PROMPT_SECTION` 补 3 个 bag 工具说明与「背包数量/位置必须调用 bag.* 工具，不要猜」约束。
-  - 测试：`client/tests/test_bag_skills.py` 28 tests（scan 从主界面开包、悬停、单屏/遮罩/双屏重叠合并与数量补读、主界面→大世界地图返回、切页成功/重试/失败、未知页、dry_run、远端失败、缺能力；count 元数据定页+多格求和+别名+跨屏去重+未收录+未找到+低置信详情 OCR 确认/否定+数量不可读；find 位置/点击详情/未找到/dry-run；`run.run_loop` E2E 两条：启动指令 bag.count 回灌与思考链 `<ui_call name="bag.find">` 回灌）；`test_ui_intent.py` 增背包路由；`test_ui_remote.py` 增 bag 接口 payload/校验。客户端全套 `D:/Python312/python.exe -m unittest discover -s tests` → **193 tests OK (skipped=3)**。
+  - 测试：`client/tests/test_bag_skills.py` 28 tests（scan 从主界面开包、悬停、单屏/遮罩/双屏重叠合并与数量补读、主界面→大世界地图返回、切页成功/重试/失败、未知页、dry_run、远端失败、缺能力；count 元数据定页+多格求和+别名+跨屏去重+未收录+未找到+低置信详情 OCR 确认/否定+数量不可读；find 位置/点击详情/未找到/dry-run；`run.run_loop` E2E 两条：启动指令 bag.count 回灌与思考链 `<ui_call name="bag.find">` 回灌）；`test_ui_intent.py` 增背包路由；`test_ui_remote.py` 增 bag 接口 payload/校验。客户端全套 `D:/Python312/python.exe -m unittest discover -s tests` → M4 时 193 tests OK；M5 后为 **199 tests OK (skipped=3)**。
 
 **M4：`bag.count` / `bag.find` + 详情校验 + 回灌**
 
@@ -368,5 +368,38 @@ verification: ok
   - M1 单图标 top-1 ≥38/40 → **40/40** ✔（GridIcon 备选 30/40，仅实验模式）；
   - M2 整帧名称 ≥38/40、数量 ≥38/40（可读格）→ **40/40 名称、可读 32/32 数量（8 格遮罩如实标 count_ok:false）**；滚动帧 40/40+40/40 ✔；耗时 PNG 1.15s / HTTP 1.09s（目标 <1.5s）✔；
   - M3 技能模拟测试通过、summary 格式稳定 ✔；元数据真实 CSV 核对 ✔；
-  - M4 假环境 E2E 通过 ✔（含低置信详情 OCR 与回灌）；**远程真实对局（M5）未执行**（需在 klvf-16 打开背包并允许滚动/悬停；滚动步长 `scroll_notches` 与真实滚动像素的标定属 M5）。
-- 已知限制（写入 CONFIGURATION F.2）：`bag.scan` 的滚动依赖滚轮步长，真实游戏若 6 格滚轮移动过大/过小可在参数中调 `scroll_notches`（1–12）与 `max_screens`；行合并基于名称重叠，若一次滚动跳过整屏（>5 行）会漏行（可用更小 `scroll_notches` 规避）；`auto_align` 搜索范围为 -104..+40 参考像素（约 ±0.6 行）；武器/圣遗物等超过 5 行的页需多屏滚动（fake 测试与真实材质页已覆盖 2 屏，真实武器页多屏属 M5）；GridIcon 仅备选；`/bag/scan_frame` 的 `mode=wiki` 未实现（400），仍以 ItemV2 为主。
+  - M4 假环境 E2E 通过 ✔（含低置信详情 OCR 与回灌）；远程真实对局（M5）见 8.3。
+- 已知限制：M5 实测后滚动参数与限制已更新，见 8.3 末尾「限制」与 CONFIGURATION F.2。
+
+
+### 8.3 M5 已实现：远程真实背包实测与调参（2026-12-29）
+
+**实测环境**：klvf-16（1920×1080，原神），客户端模块同步到 `D:/Lumine2/client/lumine2_client/env`；8010 sidecar v4 在本机（192.168.0.30:8010）；远程探针 `bag_probe.py` + `run_bag_probe_task.ps1`（无 trigger 计划任务，手动 Start，参数经 `ui_click_out\bag_args.json` 传入），脚本在 `.workbuddy/wiki_icons/bag/remote/`，实测日志/截图/报告在 `.workbuddy/wiki_icons/bag/m5/`。
+
+**关键标定结论（全部为 klvf-16 实测）**
+
+1. **滚轮事件语义**：原神把「一次 SendInput 滚轮事件」当作 1 格，与其 delta 大小无关——单次事件 delta=6×120 只移动约 18px，1 格事件也是约 18px；拆成 6 次单格事件（间隔 12ms）累计移动约 108px。→ 新增 `windows_input.wheel_notches(clicks, interval=0.012)`（按格逐次发送）；`UiSkillRuntime.scroll()` 在无 `game.ui_scroll` 钩子时改用它（有钩子的 `ProbeGame.ui_scroll` 同样改用它）。旧 `windows_input.scroll()` 保留给 6-action 旧路径不变。
+2. **行节距与步长**：行节距 175.25px；10 格 ≈ 180px ≈ 1.03 行，20 格 ≈ 360px ≈ 2.05 行。默认 `scroll_notches` 6→**20**（每次约 2 行，相邻屏仍重叠 3 行供名称匹配），`max_screens` 默认 4→**16**、上限 8→**24**；`scroll_notches` 允许范围 1–12→**1–40**。
+3. **到底与到顶**：滚过页底后画面完全不变（`_frame_unchanged` 命中，直接停止，不浪费一次扫描）；页顶向上滚只会产生约 0.3s 的弹性拉伸（10 格拉伸 +40px 后 0.3s 内弹回）。`_scroll_to_top` 改为每步 40 格（≈4 行）最多 10 次，直到画面不再变化。
+4. **材料页实际有 26 行、206 件物品**（此前 12-24 人工记录的「40 格、2389 个」只是首屏 5 行）。12-24→12-29 账号库存有变化：铁块 1047→**1077**、白铁块 537→**430**、水晶块 101→**51**，其余 37 格数量未变；当前真实首屏 40 格口径为 40 格、总量 2262。
+5. **`auto_align` 范围扩宽**：连续 2 行步进时对齐偏移每步漂移约 10px，实测 26 行扫描偏移从 -4 漂到 -99.5（原范围 [-104,+40] 在更长页面上会越界）。改为粗扫 **[-124,+60]** 步长 8（跨度 184px > 行节距 175.25px）。扩宽后第 10 行第 1 列「月落银」（右上角带「新」角标，余弦 top-1 仅 0.56–0.63）也能被正确命名，整页 206/206 名称。
+6. **多屏重复读数多数投票**：每格在连续 2 行步进下会被 3 屏左右重复识别，合并时对同一 content row/col 的 `count` 投票（多数胜；平票保留先到值），修正单屏 OCR 抖动：实测修掉 赤念果 3→30、苍晶螺 5→15、海露花 7→17、圣金虫 7→1。连续两轮完整扫描逐格完全一致（206/206 名称、206/206 数量、总量 11068）。并行改进了 `_aggregate_items`：低置信未命名格若数量可读也计入 `total_readable`（新增 `unnamed_count`，summary 注明「其中未命名格数量 N 已计入合计」）。
+7. **低置信格跨屏详情校验**：`_candidate_cells` 阈值 0.60→**0.50**；合并时记录每格最后出现屏 `cell["screen"]`，新增 `_goto_cell_screen`（当前屏命中直接用；否则回顶后向下滚 `screen` 次），`bag.count`/`bag.find` 对任意扫描屏上的低置信候选都能点击 → 全屏 OCR 读详情 → ESC 关闭；`bag.find(click=true)` 同样先导航到目标所在屏再点击。实测 `bag.count 月落银`：低置信格（score 0.5648）被详情 OCR 确认（详情文字含「月落银」「挪德卡莱区域特产」），ESC 正确关闭详情面板且仍留在背包，返回 90。
+8. **超时上调**：`skill_timeout` 默认 90→**120s**（低置信校验路径实测 71.75s：扫描 43s + 回顶/下滚 ~14s + 详情 OCR ~8s）。普通精准匹配路径 39–44s。
+
+**远程实测结果（2026-12-29，真实原神窗口）**
+
+| 用例 | 结果 | 耗时 |
+| --- | --- | --- |
+| `bag.scan` 材料页（默认参数） | **ok**：206 格、206 种、206 种可读、总量 **11068**；`数量最多：铁块 1077、白铁块 430、兽肉 315、竹节 269`；12 屏 / 11 次滚动；连续两轮逐格一致 | 39.5–44.2s |
+| `bag.count` 铁块 | **ok**：`材料页：铁块 × 1077，第 2 行第 7 列` | 38.7s |
+| `bag.count` 月落银（低置信 + 详情校验） | **ok**：`材料页：月落银 × 90，第 10 行第 1 列`，`low_confidence_checks=1`，详情 OCR 确认成功 | 71.8s |
+| `bag.find` 北陆弓原胚 `click=true` | **ok**：`「北陆弓原胚」在材料页第 1 行第 3 列，数量 3；已打开详情`，detail_texts 含「北陆弓原胚/素材/★★★★」 | 55.7s |
+| `bag.count` 和璞鸢（武器页，切页） | 切页成功并找到 2 格；武器不显示堆叠数（`count_ok:false`）→ 如实返回 `error="count_unreadable"` | 6.1s |
+| 8 个非材料页签逐页切换（武器/圣遗物/养成道具/食物/小道具/任务/贵重物品/摆设） | 全部通过 `bag_<page>_unchecked` 模板点中并校验页名成功；该账号这些页当前均 ≤5 行（39/40/40/40/39/5/36/9 格），故多屏滚动仅在材料页真实覆盖 | 2.3–3.4s/页 |
+
+**M5 验收对照**：远程 `bag.scan` 全页 206 格 / 11068 个，首屏 40 格与人工复核一致（40 格名称、40 格数量，含 3 个库存变化格 1077/430/51 已用截图逐格核对）；连续两轮结果一致；`bag.count`/`bag.find`/低置信校验/切页/负路径全部实测通过 ✔。
+
+**测试**：`server/sash/grid_scan.py` 对齐范围修改后 `test_grid_scan` + `test_bag_api` 22 tests OK，服务端 UI 全套 9 文件 82 tests OK；客户端 `test_bag_skills.py` 34 tests（新增：多数投票、未命名格数量计入合计、失配返回 `scroll_lost_track`、低置信跨屏验证、跨屏 find 点击；更新边界/默认值断言），客户端全套 **199 tests OK (skipped=3)**。
+
+**限制（写入 CONFIGURATION F.2）**：206 格材料页一次 `bag.scan` 约 40s、低置信校验可达 ~72s（默认 120s 超时内）；只被单屏看到的格子（如最后一屏新增行）没有投票冗余，数量误读仍可能；`max_screens` 默认 16（约 40 行约 320 件），更多物品的页需显式调大；滚轮「1 事件 = 1 格 ≈ 18px」是当前游戏版本/1080p 下的实测行为，改分辨率或改滚轮设置后需重新标定 `scroll_notches`；武器/圣遗物页无堆叠数字，`bag.count` 会返回 `count_unreadable`；低置信阈值 0.50 仅用于「候选进入详情校验」，图标命名仍要求余弦 ≥ 0.75。

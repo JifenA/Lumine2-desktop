@@ -133,7 +133,7 @@ class UiSkillRuntime:
     """Local executor for the deterministic UI skills."""
 
     def __init__(self, game, remote, *, dry_run: bool = False, logger=print, regions=None,
-                 skill_timeout: float = 90.0, sleep=None, clock=None, remote_timeout: float = 45.0):
+                 skill_timeout: float = 120.0, sleep=None, clock=None, remote_timeout: float = 45.0):
         self.game = game
         self.remote = remote
         self.dry_run = bool(dry_run)
@@ -354,7 +354,13 @@ class UiSkillRuntime:
         else:
             from lumine2_client.env import windows_input as inputs
 
-            sent = inputs.scroll(value)
+            # Genshin counts one wheel event as one notch regardless of delta,
+            # so send one event per notch (see windows_input.wheel_notches).
+            sender = getattr(inputs, "wheel_notches", None)
+            if callable(sender):
+                sent = sender(value)
+            else:
+                sent = inputs.scroll(value)
             if sent is False:
                 raise SkillError("input_failed", f"滚轮注入失败 ({value})")
             result = {"notches": value}
@@ -1007,4 +1013,4 @@ __all__ = [
     "AUTHORITATIVE_PREFIX", "SKILL_TIMEOUT_DEFAULT", "SkillCall", "SkillError", "SkillResult",
     "UiSkillRuntime", "breadcrumb_matches", "format_tool_message", "format_tool_result",
 ]
-SKILL_TIMEOUT_DEFAULT = 90.0
+SKILL_TIMEOUT_DEFAULT = 120.0
