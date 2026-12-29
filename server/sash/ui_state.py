@@ -169,7 +169,29 @@ def observe(frame, pack: ua.AssetPack | None = None, *, engine=None, want=None,
         if ocr_items is None:
             if engine is None:
                 raise RuntimeError("ocr engine not available for requested texts/panel")
-            ocr_items = engine.ocr(frame)
+            ocr_input = frame
+            offset_x = 0
+            # Panel-only requests only need the right-hand detail panel; OCR'ing
+            # that ROI is ~10x faster than a full-screen pass (see M3 notes).
+            if "panel" in want_set and "texts" not in want_set:
+                frame_h, frame_w = frame.shape[:2]
+                # 1300px (not 1420px) keeps the top-right OCR "X" detectable on
+                # JPEG frames; the narrower crop lost it after JPEG compression.
+                crop_x = max(0, int(round(1300 * frame_w / 1920.0)))
+                if crop_x >= 48 and frame_w - crop_x >= 64:
+                    ocr_input = frame[:, crop_x:]
+                    offset_x = crop_x
+            ocr_items = engine.ocr(ocr_input)
+            if offset_x:
+                from sash.ui_perception import OcrItem
+
+                ocr_items = [
+                    OcrItem(item.text,
+                            (item.bbox[0] + offset_x, item.bbox[1],
+                             item.bbox[2] + offset_x, item.bbox[3]),
+                            item.score)
+                    for item in ocr_items
+                ]
         if "texts" in want_set:
             response["texts"] = [item.as_dict() for item in ocr_items]
         if "panel" in want_set:

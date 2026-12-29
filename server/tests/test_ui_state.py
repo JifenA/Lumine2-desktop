@@ -110,5 +110,45 @@ class FixtureStateTests(unittest.TestCase):
         self.assertEqual(res["templates"], [])
 
 
+class PanelRoiOcrTests(unittest.TestCase):
+    def test_panel_only_request_ocrs_right_panel_roi_and_offsets_boxes(self):
+        import numpy as np
+        from sash.ui_perception import OcrItem
+
+        class _FakeEngine:
+            def __init__(self):
+                self.shapes = []
+
+            def ocr(self, frame):
+                self.shapes.append(frame.shape)
+                return [OcrItem("传送锚点", (200, 20, 290, 50), 0.99)]
+
+        engine = _FakeEngine()
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        res = us.observe(frame, _PACK, engine=engine, want=["panel"])
+        self.assertEqual(engine.shapes, [(1080, 620, 3)])
+        self.assertEqual(res["panel"]["title"]["text"], "传送锚点")
+        self.assertEqual(res["panel"]["title"]["bbox"], [1500, 20, 1590, 50])
+
+    def test_texts_request_keeps_full_frame_ocr(self):
+        import numpy as np
+        from sash.ui_perception import OcrItem
+
+        class _FakeEngine:
+            def __init__(self):
+                self.shapes = []
+
+            def ocr(self, frame):
+                self.shapes.append(frame.shape)
+                return [OcrItem("璃月", (300, 200, 360, 230), 0.95)]
+
+        engine = _FakeEngine()
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        res = us.observe(frame, _PACK, engine=engine, want=["panel", "texts"])
+        self.assertEqual(engine.shapes, [(1080, 1920, 3)])
+        self.assertEqual(res["texts"][0]["text"], "璃月")
+        self.assertEqual(res["panel"]["title"], None)
+
+
 if __name__ == "__main__":
     unittest.main()

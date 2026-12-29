@@ -253,3 +253,27 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 拼接后只替换占位符：`<instruction>` 替换为任务目标，`<history_rounds>` 替换为服务端返回的 `reasoning_history_rounds`。
 
 **新增与自定义提示词：** 新增游戏时，复制 `prompts/games/` 中已有的文件为 `prompts/games/<game>_cn.txt`（或 `_en.txt`），修改按键与玩法部分即可。推荐使 system prompt 的语言与游戏内使用的语言保持一致。你也可以自由添加或修改任意游戏的 system prompt，例如补充游戏背景知识、机制说明、注意事项或游玩策略，来引导模型行为并进一步提升其能力。
+
+<a id="ui-tools"></a>
+
+## F. UI 技能工具（`LUMINE_UI_TOOLS`，阶段一 M3–M4）
+
+阶段一把确定性菜单技能（`ui.observe` / `ui.return_main` / `map.teleport`）接到客户端思考链中。默认全部关闭，旧行为不变；需要用环境变量显式开启。
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LUMINE_UI_URL` | 未设置 | 8010 感知 sidecar 地址（如 `http://192.168.0.30:8010`）；未设置时文字/图标点击走本地 OCR，UI 技能自动停用并打印警告 |
+| `LUMINE_UI_TOOLS` | `0` | `1` 开启客户端 UI 技能、思考链 `<ui_call>` 解析、指令路由与 `<tool_result>` 回灌；要求 sidecar `/health.capabilities` 含 `ui.observe`、`map.markers`、`ui.click_template`，否则自动降级为仅 `/ui/locate` 模式 |
+| `LUMINE_UI_DRY_RUN` | `0` | `1` 时技能只记录/打印将要执行的按键与点击，不向游戏注入任何输入 |
+| `LUMINE_UI_CLICK` | `1` | 原有文字/图标点击开关；`0` 会同时停用依赖它的 sidecar 连接 |
+
+**使用方式**
+1. 启动 8010 sidecar（需先执行 `python tools/import_bettergi_assets.py` 导入模板到本地 `server/sash/ui_assets/`）。
+2. 设置 `LUMINE_UI_URL` 与 `LUMINE_UI_TOOLS=1`（首次可加 `LUMINE_UI_DRY_RUN=1` 只观察日志）。
+3. 正常启动客户端。启动指令若形如“传送到地中之盐的传送锚点”“回到主界面”“看看现在是什么界面”，会在第一次模型请求前直接执行对应技能；模型在思考中输出 `<ui_call name="map.teleport">{"target":"地中之盐"}</ui_call>` 也会触发技能。
+4. 技能结束后客户端重新截图，并把单条文本 `<tool_result name="..." ok="true|false">{...}</tool_result>`（前置“以此为准，忽略此前猜测”）与新截图一起作为下一轮用户消息；技能调用轮不执行模型动作、不触发 action-only 刷新。
+5. 运行日志中搜索 `[ui_tools]` / `[ui_skill]`；`execution_data/*.jsonl` 的记录带 `ui_skill`（技能名、参数、结果）与 `ui_skill_calls`。
+
+**回滚**：删除或设置 `LUMINE_UI_TOOLS=0` 即完全回到旧模式（`<ui_click>/<ui_look>` + `/ui/locate`）；无需改动代码或提示词。旧版 sidecar 缺少新接口时客户端会自动打印 `[ui_tools] disabled: sidecar lacks ...` 并降级，不会中断运行。
+
+**当前限制**：`map.teleport` 只处理当前地图视野内的锚点（阶段三再补缩放/拖拽寻址）；面板识别使用整屏 OCR，可能耗时数秒，默认技能超时 30s；模板素材仅本地导入、不入库。

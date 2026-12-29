@@ -1,0 +1,882 @@
+"""Deterministic client-side UI skills for Lumine2 tool calls.
+
+The LLM only names a goal (``map.teleport(target="地中之盐")``); this module
+drives the whole multi-step loop locally: screenshot -> sidecar perception RPC
+-> click/key -> wait -> verify, then returns a compact ``SkillResult`` whose
+``summary`` the model can repeat.  ``LUMINE_UI_DRY_RUN=1`` turns every input
+into a logged no-op so a new environment can be exercised without touching the
+game.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import time
+
+from lumine2_client.env.ui_names import name_matches
+from lumine2_client.env.ui_targeting import frame_change
+
+CATEGORY_LABELS = {
+    "main": "主界面",
+    "big_map": "大地图",
+    "bag": "背包",
+    "menu": "菜单/弹窗",
+    "talk": "对话中",
+    "domain": "秘境中",
+    "unknown": "未知界面",
+}
+CLOSE_TEMPLATE_PREFERENCE = ("page_close_white", "map_close_button", "close_x")
+CANCEL_TEMPLATE_PREFERENCE = ("btn_black_cancel", "btn_white_cancel", "page_close_white")
+GENERIC_TARGET_WORDS = {"传送锚点", "锚点", "七天神像", "神像", "秘境", "征讨领域", "传送点", "传送"}
+TOOL_CATALOG = ("ui.observe", "ui.return_main", "map.teleport")
+
+
+@dataclass
+class SkillCall:
+    name: str
+    args: dict = field(default_factory=dict)
+    source: str = "intent"  # "intent" | "ui_call" | "cli"
+
+    def as_dict(self) -> dict:
+        return {"name": self.name, "args": dict(self.args or {}), "source": self.source}
+
+
+@dataclass
+class SkillResult:
+    ok: bool
+    tool: str
+    summary: str
+    data: dict | None = None
+    error: str | None = None
+    next_hints: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        out = {"ok": bool(self.ok), "tool": self.tool, "summary": self.summary}
+        if self.data is not None:
+            out["data"] = self.data
+        if self.error:
+            out["error"] = self.error
+        if self.next_hints:
+            out["next_hints"] = list(self.next_hints)
+        return out
+
+
+class SkillError(RuntimeError):
+    """Structured failure that maps directly onto a ``SkillResult``."""
+
+    def __init__(self, code: str, message: str | None = None, hints=None):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+        self.hints = list(hints or [])
+
+
+def format_tool_result(result: SkillResult, *, max_json_chars: int = 3600) -> str:
+    """Serialize a skill result as the XML-ish ``<tool_result>`` tag."""
+    payload = {"summary": result.summary}
+    if result.data is not None:
+        payload["data"] = result.data
+    if result.error:
+        payload["error"] = result.error
+    if result.next_hints:
+        payload["next_hints"] = list(result.next_hints)
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    if len(text) > max_json_chars and result.data is not None:
+        payload["data"] = {"truncated": True, "keys": sorted(str(key) for key in result.data)}
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    if len(text) > max_json_chars:
+        payload.pop("data", None)
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)[:max_json_chars]
+    return f'<tool_result name="{result.tool}" ok="{"true" if result.ok else "false"}">{text}</tool_result>'
+
+
+AUTHORITATIVE_PREFIX = "以下为客户端工具实测结果，以此为准，忽略此前对界面的猜测。"
+
+
+def format_tool_message(result: SkillResult, *, max_json_chars: int = 3600) -> str:
+    """Tool result text injected as the single user text part on the next turn."""
+    return AUTHORITATIVE_PREFIX + "\n" + format_tool_result(result, max_json_chars=max_json_chars)
+
+
+def _text_field(field_value) -> str:
+    if isinstance(field_value, dict):
+        return str(field_value.get("text") or "")
+    return str(field_value or "")
+
+
+def _field_point(field_value):
+    if not isinstance(field_value, dict):
+        return None
+    point = field_value.get("point")
+    if isinstance(point, (list, tuple)) and len(point) == 2:
+        return [int(point[0]), int(point[1])]
+    bbox = field_value.get("bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        return [int((bbox[0] + bbox[2]) // 2), int((bbox[1] + bbox[3]) // 2)]
+    return None
+
+
+def breadcrumb_matches(target: str, region: str | None, breadcrumb: str) -> tuple[bool, float]:
+    """Match the target (or the region for a generic target) against the OCR breadcrumb."""
+    ok, score = name_matches(target, breadcrumb)
+    if ok:
+        return True, score
+    if region:
+        region_ok, region_score = name_matches(region, breadcrumb)
+        if region_ok and (target.strip() in GENERIC_TARGET_WORDS):
+            return True, region_score
+    return False, score
+
+
+class UiSkillRuntime:
+    """Local executor for the deterministic UI skills."""
+
+    def __init__(self, game, remote, *, dry_run: bool = False, logger=print, regions=None,
+                 skill_timeout: float = 30.0, sleep=None, clock=None, remote_timeout: float = 30.0):
+        self.game = game
+        self.remote = remote
+        self.dry_run = bool(dry_run)
+        self.logger = logger if logger is not None else (lambda *args, **kwargs: None)
+        self.regions = dict(regions or {})
+        self.skill_timeout = float(skill_timeout)
+        self._sleep = sleep or time.sleep
+        self._clock = clock or time.monotonic
+        self.remote_timeout = float(remote_timeout)
+        self.last_frame_id = None
+        self.last_frame_size = (1920, 1080)
+        self.actions: list[dict] = []
+        self._deadline = None
+
+    # ── base actions ──────────────────────────────────────────────────────
+
+    def _check_stop(self):
+        event = getattr(self.game, "stop_event", None)
+        if event is not None and event.is_set():
+            raise KeyboardInterrupt
+        check = getattr(self.game, "_check_stop", None)
+        if callable(check):
+            check()
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _check_deadline(self):
+        if self._deadline is not None and self._now() > self._deadline:
+            raise SkillError("skill_timeout", f"工具执行超过 {self.skill_timeout:g}s 超时，已安全中止",
+                             hints=["检查游戏画面/网络后重试，或缩小操作范围"])
+
+    def _require_focus(self):
+        focus_state = getattr(self.game, "focus_state", None)
+        if not callable(focus_state):
+            return True
+        try:
+            focused = focus_state()[0]
+        except Exception as exc:
+            raise SkillError("focus_lost", f"无法确认游戏窗口焦点: {exc}",
+                             hints=["确认游戏窗口存在且未被关闭"]) from exc
+        if not focused:
+            raise SkillError("focus_lost", "游戏窗口不在前台，已停止 UI 操作",
+                             hints=["切回游戏窗口后重试"])
+        return True
+
+    def capture(self, *, after_frame_id=None):
+        self._check_stop()
+        observe = getattr(self.game, "observe")
+        try:
+            out = observe(after_frame_id=after_frame_id)
+        except TypeError:
+            out = observe()
+        if isinstance(out, tuple):
+            frame = out[0]
+            metadata = out[1] if len(out) > 1 and isinstance(out[1], dict) else {}
+        else:
+            frame, metadata = out, {}
+        if frame is None:
+            raise SkillError("no_frame", "未获取到游戏画面", hints=["确认游戏窗口正在渲染"])
+        frame_id = metadata.get("observation_frame_id")
+        if isinstance(frame_id, int):
+            self.last_frame_id = frame_id if self.last_frame_id is None else max(self.last_frame_id, frame_id)
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) >= 2:
+            self.last_frame_size = (int(shape[1]), int(shape[0]))
+        return frame
+
+    def wait(self, seconds: float):
+        self._check_stop()
+        deadline = self._now() + max(0.0, float(seconds))
+        while True:
+            self._check_stop()
+            remaining = deadline - self._now()
+            if remaining <= 0:
+                break
+            self._sleep(min(remaining, 0.15))
+
+    def press(self, key: str, hold_ms: int = 45):
+        key_name = str(key).lower()
+        self._require_focus()
+        self._check_stop()
+        if self.dry_run:
+            record = {"dry_run": True, "key": key_name, "hold_ms": int(hold_ms)}
+            self.actions.append({"type": "press", **record})
+            return record
+        active = set(getattr(self.game, "active_keys", ()) or ())
+        if active:
+            try:
+                self.game._release_keys(active)
+            except Exception:
+                pass
+        setter = getattr(self.game, "_set_key", None)
+
+        def send(pressed: bool):
+            if callable(setter):
+                result = setter(key_name, pressed)
+            else:
+                from lumine2_client.env import windows_input as inputs
+
+                result = inputs.set_key(key_name, pressed)
+            if result is False:
+                raise SkillError("input_failed", f"按键 {key_name} 注入失败")
+
+        send(True)
+        try:
+            if hold_ms > 0:
+                self.wait(hold_ms / 1000.0)
+        finally:
+            send(False)
+        record = {"key": key_name, "hold_ms": int(hold_ms)}
+        self.actions.append({"type": "press", **record})
+        return record
+
+    def click_point(self, point, frame_size=None, *, bbox=None, reference=None) -> dict:
+        self._require_focus()
+        self._check_stop()
+        if frame_size is None:
+            frame_size = self.last_frame_size
+        size = (int(frame_size[0]), int(frame_size[1]))
+        target = [int(point[0]), int(point[1])]
+        if self.dry_run:
+            record = {"dry_run": True, "frame_point": target, "frame_size": list(size)}
+            self.actions.append({"type": "click", **record})
+            return record
+        active = set(getattr(self.game, "active_keys", ()) or ())
+        if active:
+            try:
+                self.game._release_keys(active)
+            except Exception:
+                pass
+        try:
+            try:
+                result = self.game.ui_click(target, frame_size=size, bbox=bbox, reference=reference)
+            except TypeError:
+                result = self.game.ui_click(target, frame_size=size)
+        except Exception as exc:
+            name = type(exc).__name__.lower()
+            code = "focus_lost" if "focus" in name or "焦点" in str(exc) or "focus" in str(exc).lower() else "click_failed"
+            raise SkillError(code, f"点击失败: {exc}",
+                             hints=["确认游戏窗口在前台且输入未被拦截"]) from exc
+        if result is None:
+            result = {}
+        self.actions.append({"type": "click", "frame_point": target,
+                             "frame_size": list(size),
+                             "skipped": bool(isinstance(result, dict) and result.get("skipped"))})
+        return result
+
+    def wait_stable(self, *, timeout: float = 1.5, diff_threshold: float = 0.02,
+                    interval: float = 0.15, first_delay: float = 0.0, after_frame_id=None):
+        """Capture frames until two consecutive ones are nearly identical."""
+        if first_delay > 0:
+            self.wait(first_delay)
+        deadline = self._now() + max(0.0, float(timeout))
+        previous = self.capture(after_frame_id=after_frame_id)
+        while self._now() < deadline:
+            self.wait(interval)
+            current = self.capture()
+            change = frame_change(previous, current)
+            if change is None:
+                return current
+            if change["changed_fraction"] <= diff_threshold and change["mean_abs"] <= 2.0:
+                return current
+            previous = current
+        return previous
+
+    # ── sidecar RPC wrappers ──────────────────────────────────────────────
+
+    def _call_remote(self, method: str, *args, **kwargs):
+        if self.remote is None or not hasattr(self.remote, method):
+            raise SkillError("unsupported_capability", f"sidecar 不支持 /{method.replace('_', ' ')}",
+                             hints=["升级并重启 8010 sidecar，或关闭 LUMINE_UI_TOOLS 回退旧模式"])
+        kwargs.setdefault("timeout", self.remote_timeout)
+        try:
+            return getattr(self.remote, method)(*args, **kwargs)
+        except TypeError:
+            kwargs.pop("timeout", None)
+            try:
+                return getattr(self.remote, method)(*args, **kwargs)
+            except Exception as exc:
+                raise SkillError("remote_error", f"感知服务请求失败: {exc}",
+                                 hints=["检查 8010 sidecar 是否在线"]) from exc
+        except Exception as exc:
+            raise SkillError("remote_error", f"感知服务请求失败: {exc}",
+                             hints=["检查 8010 sidecar 是否在线"]) from exc
+
+    def observe(self, frame, *, want=("state", "templates"), include_map: bool = False) -> dict:
+        data = self._call_remote("observe", frame, want=tuple(want), include_map=bool(include_map))
+        if not isinstance(data, dict) or not isinstance(data.get("ui"), dict):
+            raise SkillError("remote_error", "感知服务返回格式异常")
+        return data
+
+    def map_markers(self, frame, *, classes=None, panel_open: bool = False) -> dict:
+        kwargs = {}
+        if classes:
+            kwargs["classes"] = list(classes)
+        if panel_open:
+            kwargs["panel_open"] = True
+        data = self._call_remote("map_markers", frame, **kwargs)
+        if not isinstance(data, dict) or not isinstance(data.get("markers"), list):
+            raise SkillError("remote_error", "感知服务返回的地图标记格式异常")
+        return data
+
+    def find_template_plan(self, frame, target: str):
+        plan = self._call_remote("click_template", frame, target)
+        if plan is None:
+            return None
+        if not isinstance(plan, dict) or not isinstance(plan.get("point"), (list, tuple)):
+            raise SkillError("remote_error", "感知服务返回的模板点击计划异常")
+        return plan
+
+    def _observe_state(self, frame) -> dict:
+        return self.observe(frame, want=("state",), include_map=True)
+
+    @staticmethod
+    def _category(obs: dict) -> str:
+        return str(((obs or {}).get("ui") or {}).get("category") or "unknown")
+
+    @staticmethod
+    def _flags(obs: dict) -> dict:
+        return dict(((obs or {}).get("ui") or {}).get("flags") or {})
+
+    def _frame_size(self, frame, obs=None):
+        size = (obs or {}).get("frame_size") if isinstance(obs, dict) else None
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            return (int(size[0]), int(size[1]))
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) >= 2:
+            return (int(shape[1]), int(shape[0]))
+        return self.last_frame_size
+
+    @staticmethod
+    def _find_hit(obs: dict, keys):
+        templates = [hit for hit in ((obs or {}).get("templates") or []) if isinstance(hit, dict)]
+        for key in keys:
+            for hit in templates:
+                if hit.get("key") == key and isinstance(hit.get("point"), (list, tuple)):
+                    return hit
+        return None
+
+    # ── skill registry ────────────────────────────────────────────────────
+
+    def run(self, call: SkillCall) -> SkillResult:
+        if isinstance(call, dict):
+            call = SkillCall(str(call.get("name") or ""), dict(call.get("args") or {}),
+                             str(call.get("source") or "cli"))
+        name = str(call.name or "").strip()
+        args = dict(call.args or {})
+        handler = getattr(self, "_skill_" + name.replace(".", "_"), None) if name else None
+        if handler is None:
+            return SkillResult(False, name or "unknown", f"未知工具：{name or '(空)'}",
+                               error="unknown_skill", next_hints=list(TOOL_CATALOG))
+        self.actions = []
+        self._deadline = self._now() + self.skill_timeout
+        started = self._now()
+        try:
+            self._check_deadline()
+            result = handler(args)
+        except SkillError as exc:
+            result = SkillResult(False, name, exc.message, error=exc.code,
+                                 next_hints=list(exc.hints))
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 - tool failures must not crash the loop
+            result = SkillResult(False, name, f"工具执行异常：{type(exc).__name__}: {exc}",
+                                 error="skill_error", next_hints=["ui.observe 查看当前界面后重试"])
+        if not isinstance(result, SkillResult):
+            result = SkillResult(False, name, "工具返回值异常", error="skill_error")
+        result.tool = name
+        elapsed = round((self._now() - started) * 1000.0, 1)
+        self.logger(f"[ui_skill] {name} ok={result.ok} error={result.error} "
+                    f"elapsed={elapsed}ms summary={result.summary}")
+        return result
+
+    # ── ui.observe ────────────────────────────────────────────────────────
+
+    def _skill_ui_observe(self, args: dict) -> SkillResult:
+        tool = "ui.observe"
+        raw_want = args.get("want") or ("state", "templates")
+        if isinstance(raw_want, str):
+            raw_want = (raw_want,)
+        want = [str(item) for item in raw_want]
+        if "state" not in want:
+            want.insert(0, "state")
+        include_map = bool(args.get("include_map", True)) or "map" in want
+        frame = self.capture()
+        obs = self.observe(frame, want=tuple(want), include_map=include_map)
+        category = self._category(obs)
+        flags = {key: bool(value) for key, value in self._flags(obs).items() if value}
+        bag_page = obs.get("bag_page")
+        bag_label = obs.get("bag_page_label")
+        frame_size = self._frame_size(frame, obs)
+        data = {
+            "category": category,
+            "flags": flags,
+            "bag_page": bag_page,
+            "bag_page_label": bag_label,
+            "templates": [
+                {"key": hit.get("key"), "role": hit.get("role"),
+                 "score": hit.get("score"), "point": hit.get("point")}
+                for hit in (obs.get("templates") or []) if isinstance(hit, dict)
+            ][:10],
+            "frame_size": list(frame_size),
+        }
+        summary = f"当前在{CATEGORY_LABELS.get(category, category)}"
+        map_info = obs.get("map") if isinstance(obs.get("map"), dict) else None
+        if map_info:
+            data["map"] = {key: map_info.get(key) for key in
+                           ("is_big_map", "underground", "zoom_ratio", "zoom_slider_y", "scale_level")}
+            if map_info.get("is_big_map") and category == "big_map":
+                zoom = ""
+                if map_info.get("scale_level") is not None:
+                    zoom = f"（缩放 {map_info['scale_level']}）"
+                elif map_info.get("zoom_ratio") is not None:
+                    zoom = f"（缩放比 {float(map_info['zoom_ratio']):.2f}）"
+                summary = f"当前在大地图{zoom}"
+                if args.get("markers", True) and hasattr(self.remote, "map_markers"):
+                    try:
+                        marker_data = self.map_markers(
+                            frame, classes=args.get("classes") or ("teleport_waypoint",),
+                            panel_open=bool(flags.get("closable")))
+                    except SkillError:
+                        marker_data = None
+                    if marker_data is not None:
+                        markers = [item for item in marker_data.get("markers", []) if isinstance(item, dict)]
+                        data["markers_count"] = len(markers)
+                        data["markers"] = [
+                            {"class": item.get("class") or item.get("key"),
+                             "point": item.get("point"), "score": item.get("score")}
+                            for item in markers[:8]
+                        ]
+                        summary += f"，可见 {len(markers)} 个传送锚点"
+        if category == "bag":
+            page_text = bag_label or bag_page
+            if page_text:
+                summary = f"当前在背包（{page_text}）"
+            else:
+                summary = "当前在背包"
+        if "texts" in obs and isinstance(obs.get("texts"), list):
+            data["texts_count"] = len(obs["texts"])
+            summary += f"，屏幕文字 {len(obs['texts'])} 条"
+            if args.get("include_texts"):
+                data["texts"] = [str(item.get("text", "")) for item in obs["texts"][:20]
+                                 if isinstance(item, dict)]
+        return SkillResult(True, tool, summary, data=data)
+
+    # ── ui.return_main ────────────────────────────────────────────────────
+
+    def _skill_ui_return_main(self, args: dict) -> SkillResult:
+        tool = "ui.return_main"
+        steps: list[dict] = []
+        last_category = "unknown"
+        for attempt in range(6):
+            self._check_deadline()
+            frame = self.capture()
+            obs = self.observe(frame, want=("state", "templates", "buttons"), include_map=True)
+            category = self._category(obs)
+            flags = self._flags(obs)
+            last_category = category
+            if category == "main" and flags.get("in_main_ui", True):
+                summary = "已回到主界面" if steps else "当前已在主界面"
+                return SkillResult(True, tool, summary,
+                                   data={"attempts": attempt + 1, "category": "main", "steps": steps})
+            frame_size = self._frame_size(frame, obs)
+            if category == "talk":
+                if self.dry_run:
+                    steps.append({"attempt": attempt + 1, "category": "talk", "action": "key:space", "dry_run": True})
+                    return SkillResult(True, tool, "演练：当前在对话中，将按空格推进对话",
+                                       data={"dry_run": True, "category": category, "steps": steps})
+                steps.append({"attempt": attempt + 1, "category": "talk", "action": "key:space"})
+                self.press("space")
+                self.wait(0.4)
+                continue
+            if category in ("bag", "menu", "big_map", "domain"):
+                if category == "menu" or flags.get("prompt_dialog"):
+                    preference = CANCEL_TEMPLATE_PREFERENCE
+                elif category == "big_map":
+                    preference = ("map_close_button",) + CLOSE_TEMPLATE_PREFERENCE
+                else:
+                    preference = CLOSE_TEMPLATE_PREFERENCE
+                hit = self._find_hit(obs, preference)
+                if self.dry_run:
+                    action = ({"action": "click_template", "template": hit.get("key"),
+                               "point": hit.get("point")} if hit else {"action": "key:esc"})
+                    steps.append({"attempt": attempt + 1, "category": category, "dry_run": True, **action})
+                    label = CATEGORY_LABELS.get(category, category)
+                    return SkillResult(True, tool, f"演练：当前在{label}，将{('点击 ' + str(hit.get('key'))) if hit else '按 ESC'} 返回主界面",
+                                       data={"dry_run": True, "category": category, "steps": steps})
+                if hit:
+                    steps.append({"attempt": attempt + 1, "category": category,
+                                  "action": "click_template", "template": hit.get("key"),
+                                  "point": hit.get("point")})
+                    result = self.click_point(hit["point"], frame_size=frame_size, bbox=hit.get("bbox"))
+                    if isinstance(result, dict) and result.get("skipped"):
+                        steps.append({"attempt": attempt + 1, "action": "key:esc", "reason": "click_skipped"})
+                        self.press("esc")
+                else:
+                    steps.append({"attempt": attempt + 1, "category": category,
+                                  "action": "key:esc", "reason": "no_close_template"})
+                    self.press("esc")
+                self.wait(0.45)
+                continue
+            # unknown / domain without a close template
+            if self.dry_run:
+                steps.append({"attempt": attempt + 1, "category": category, "action": "key:esc", "dry_run": True})
+                return SkillResult(True, tool, "演练：当前界面未知，将按 ESC 尝试返回主界面",
+                                   data={"dry_run": True, "category": category, "steps": steps})
+            steps.append({"attempt": attempt + 1, "category": category, "action": "key:esc"})
+            self.press("esc")
+            self.wait(0.45)
+        return SkillResult(False, tool,
+                           f"尝试 6 次后仍未回到主界面（当前：{CATEGORY_LABELS.get(last_category, last_category)}）",
+                           data={"attempts": 6, "category": last_category, "steps": steps},
+                           error="return_main_failed",
+                           next_hints=["当前界面无法识别或关闭，请人工查看游戏画面"])
+
+    # ── map.teleport (v1: pins visible in the current map view) ───────────
+
+    def _marker_classes(self, args: dict, target: str) -> list[str]:
+        explicit = args.get("classes")
+        if isinstance(explicit, (list, tuple)) and explicit:
+            return [str(item) for item in explicit]
+        kind = str(args.get("kind") or "").strip().lower()
+        text = target + " " + kind
+        if "七天神像" in target or "神像" in target:
+            return ["statue_of_the_seven"]
+        if "秘境" in target or "征讨" in target:
+            return ["domain", "domain2"]
+        if kind == "statue":
+            return ["statue_of_the_seven"]
+        if kind == "domain":
+            return ["domain", "domain2"]
+        return ["teleport_waypoint"]
+
+    @staticmethod
+    def _sort_markers(markers: list[dict], frame_size) -> list[dict]:
+        cx, cy = frame_size[0] / 2.0, frame_size[1] / 2.0
+
+        def key(item):
+            point = item.get("point") or [0, 0]
+            distance = (float(point[0]) - cx) ** 2 + (float(point[1]) - cy) ** 2
+            return (distance, float(point[1]), float(point[0]))
+
+        return sorted([item for item in markers if isinstance(item, dict)
+                       and isinstance(item.get("point"), (list, tuple)) and len(item["point"]) == 2],
+                      key=key)
+
+    def _close_panel(self, frame, frame_size, panel: dict) -> dict:
+        close = panel.get("close") if isinstance(panel, dict) else None
+        point = _field_point(close)
+        if point is not None:
+            result = self.click_point(point, frame_size=frame_size, bbox=close.get("bbox"), reference=frame)
+            return {"action": "click_panel_close", "point": point,
+                    "skipped": bool(isinstance(result, dict) and result.get("skipped"))}
+        self.press("esc")
+        return {"action": "key:esc", "reason": "panel_close_missing"}
+
+    def _wait_for_category(self, wanted, *, timeout: float, poll: float = 0.3):
+        deadline = min(self._deadline if self._deadline is not None else float("inf"),
+                       self._now() + max(0.0, float(timeout)))
+        last_frame = None
+        last_obs = None
+        while True:
+            self._check_stop()
+            frame = self.capture()
+            obs = self._observe_state(frame)
+            last_frame, last_obs = frame, obs
+            if self._category(obs) in wanted:
+                return frame, obs
+            if self._now() >= deadline:
+                return last_frame, last_obs
+            self.wait(poll)
+
+    def _close_overlays_for_map(self, frame, obs, steps: list[dict]):
+        category = self._category(obs)
+        for _ in range(3):
+            if category in ("main", "big_map"):
+                break
+            self._check_deadline()
+            hit = self._find_hit(obs, CLOSE_TEMPLATE_PREFERENCE)
+            if self.dry_run:
+                steps.append({"action": "click_template" if hit else "key:esc", "reason": "close_overlay",
+                              "template": hit.get("key") if hit else None, "dry_run": True})
+                return frame, obs
+            if hit:
+                steps.append({"action": "click_template", "reason": "close_overlay",
+                              "template": hit.get("key"), "point": hit.get("point")})
+                self.click_point(hit["point"], frame_size=self._frame_size(frame, obs), bbox=hit.get("bbox"))
+            else:
+                steps.append({"action": "key:esc", "reason": "close_overlay"})
+                self.press("esc")
+            self.wait(0.45)
+            frame = self.capture()
+            obs = self._observe_state(frame)
+            category = self._category(obs)
+            if category == "talk":
+                break
+        return frame, obs
+
+    def _skill_map_teleport(self, args: dict) -> SkillResult:
+        tool = "map.teleport"
+        target = str(args.get("target") or "").strip()
+        if not target:
+            return SkillResult(False, tool, "缺少目标名称 target",
+                               error="missing_target",
+                               next_hints=['调用示例：<ui_call name="map.teleport">{"target":"地中之盐"}</ui_call>'])
+        region = str(args.get("region") or "").strip() or None
+        try:
+            max_candidates = int(args.get("max_candidates", 8))
+        except (TypeError, ValueError):
+            max_candidates = 8
+        max_candidates = max(1, min(max_candidates, 24))
+        classes = self._marker_classes(args, target)
+        steps: list[dict] = []
+
+        frame = self.wait_stable(timeout=0.6, interval=0.15, first_delay=0.0)
+        obs = self._observe_state(frame)
+        category = self._category(obs)
+        flags = self._flags(obs)
+        if category == "talk":
+            return SkillResult(False, tool, "当前在对话中，无法打开地图", error="in_talk",
+                               data={"steps": steps},
+                               next_hints=["先结束对话（按空格/点击跳过），再调用 map.teleport"])
+        if category in ("bag", "menu"):
+            before = category
+            frame, obs = self._close_overlays_for_map(frame, obs, steps)
+            category = self._category(obs)
+            flags = self._flags(obs)
+            if self.dry_run and before in ("bag", "menu") and category == before:
+                return SkillResult(True, tool,
+                                   f"演练：当前在{CATEGORY_LABELS.get(before, before)}，将先关闭界面再打开地图寻找「{target}」",
+                                   data={"dry_run": True, "target": target, "steps": steps})
+            if category == "talk":
+                return SkillResult(False, tool, "关闭覆盖界面后进入了对话，已停止", error="in_talk",
+                                   data={"steps": steps})
+
+        if category == "main":
+            if self.dry_run:
+                steps.append({"action": "key:m", "reason": "open_map", "dry_run": True})
+                return SkillResult(True, tool, f"演练：当前在主界面，将按 M 打开地图并寻找「{target}」",
+                                   data={"dry_run": True, "target": target, "steps": steps})
+            opened = False
+            for attempt in range(2):
+                self._check_deadline()
+                steps.append({"action": "key:m", "reason": "open_map", "attempt": attempt + 1})
+                self.press("m")
+                self.wait(0.7)
+                frame, obs = self._wait_for_category(("big_map",), timeout=2.5)
+                category = self._category(obs)
+                if category == "big_map":
+                    opened = True
+                    break
+            if not opened:
+                return SkillResult(False, tool, "按下 M 后未检测到大地图界面", error="map_not_open",
+                                   data={"target": target, "category": category, "steps": steps},
+                                   next_hints=["确认游戏窗口在前台且当前没有阻塞对话；可先调用 ui.observe"])
+        elif category != "big_map":
+            return SkillResult(False, tool,
+                               f"当前界面为{CATEGORY_LABELS.get(category, category)}，无法开始地图传送",
+                               error="ui_state_unknown",
+                               data={"target": target, "category": category, "steps": steps},
+                               next_hints=["可先调用 ui.return_main，或手动打开地图后重试"])
+
+        flags = self._flags(obs)
+        frame_size = self._frame_size(frame, obs)
+        if self.dry_run:
+            marker_data = None
+            try:
+                marker_data = self.map_markers(frame, classes=classes, panel_open=bool(flags.get("closable")))
+            except SkillError:
+                marker_data = None
+            count = len(marker_data.get("markers", [])) if isinstance(marker_data, dict) else 0
+            steps.append({"action": "click_anchor", "dry_run": True, "would_candidates": count})
+            return SkillResult(True, tool,
+                               f"演练：已在大地图，找到 {count} 个候选标记，将依次点选核对面板后传送至「{target}」",
+                               data={"dry_run": True, "target": target, "region": region,
+                                     "markers_count": count,
+                                     "candidates": self._sort_markers(
+                                         marker_data.get("markers", []) if marker_data else [], frame_size)[:5],
+                                     "steps": steps})
+
+        attempts = 0
+        tried: list[tuple[int, int]] = []
+        while attempts < max_candidates:
+            self._check_deadline()
+            frame = self.wait_stable(timeout=0.5, interval=0.15) if attempts else frame
+            obs = self._observe_state(frame)
+            category = self._category(obs)
+            if category != "big_map":
+                if category == "main":
+                    steps.append({"action": "key:m", "reason": "reopen_map"})
+                    self.press("m")
+                    frame, obs = self._wait_for_category(("big_map",), timeout=2.5)
+                    category = self._category(obs)
+                if category != "big_map":
+                    break
+            frame = self.wait_stable(timeout=0.4, interval=0.12) if attempts else frame
+            frame_size = self._frame_size(frame, obs)
+            marker_data = self.map_markers(frame, classes=classes, panel_open=False)
+            markers = self._sort_markers(marker_data.get("markers", []), frame_size)
+            remaining = [item for item in markers
+                         if not any(abs(int(item["point"][0]) - tx) <= 8 and abs(int(item["point"][1]) - ty) <= 8
+                                    for tx, ty in tried)]
+            if not remaining:
+                if attempts == 0:
+                    return SkillResult(False, tool,
+                                       f"当前地图视野内没有找到「{target}」对应的候选传送点",
+                                       error="target_not_found_in_view",
+                                       data={"target": target, "region": region, "markers_seen": 0,
+                                             "classes": classes, "steps": steps},
+                                       next_hints=["目标可能在当前视野外，需要移动或缩放地图（阶段三 map.travel）"])
+                break
+            candidate = remaining[0]
+            tried.append((int(candidate["point"][0]), int(candidate["point"][1])))
+            attempts += 1
+            step = {"candidate": attempts,
+                    "marker": {"class": candidate.get("class") or candidate.get("key"),
+                               "point": [int(candidate["point"][0]), int(candidate["point"][1])],
+                               "score": candidate.get("score")}}
+            steps.append(step)
+            self.logger(f"[ui_skill] map.teleport candidate {attempts}: {step['marker']}")
+            anchor_click = self.click_point(candidate["point"], frame_size=frame_size,
+                                            bbox=candidate.get("bbox"))
+            if isinstance(anchor_click, dict) and anchor_click.get("skipped"):
+                step["anchor_click_skipped"] = anchor_click.get("reason")
+            self.wait(0.55)
+            frame2 = self.capture()
+            obs2 = self.observe(frame2, want=("state", "panel"), include_map=True)
+            panel = obs2.get("panel") if isinstance(obs2.get("panel"), dict) else {}
+            title = _text_field(panel.get("title"))
+            crumb = _text_field(panel.get("breadcrumb"))
+            if not title and not crumb:
+                change = frame_change(frame, frame2)
+                if change is None or change.get("changed_fraction", 1.0) < 0.02:
+                    # Click may have been swallowed by an animation: retry once.
+                    steps.append({"candidate": attempts, "action": "retry_click_anchor",
+                                  "reason": "panel_not_open"})
+                    self.click_point(candidate["point"], frame_size=frame_size, bbox=candidate.get("bbox"))
+                    self.wait(0.6)
+                    frame2 = self.capture()
+                    obs2 = self.observe(frame2, want=("state", "panel"), include_map=True)
+                    panel = obs2.get("panel") if isinstance(obs2.get("panel"), dict) else {}
+                    title = _text_field(panel.get("title"))
+                    crumb = _text_field(panel.get("breadcrumb"))
+            step["panel"] = {"title": title or None, "breadcrumb": crumb or None}
+            frame2_size = self._frame_size(frame2, obs2)
+            if not title and not crumb:
+                step["matched"] = False
+                step["reason"] = "panel_missing"
+                continue
+            matched, score = breadcrumb_matches(target, region, crumb)
+            step["panel_match"] = {"ok": bool(matched), "score": round(float(score), 3)}
+            if matched:
+                confirm = panel.get("confirm")
+                confirm_plan = None
+                if isinstance(confirm, dict) and _field_point(confirm) is not None:
+                    confirm_plan = {"point": _field_point(confirm), "bbox": confirm.get("bbox"),
+                                    "source": "ocr"}
+                else:
+                    plan = None
+                    try:
+                        plan = self.find_template_plan(frame2, "go_teleport")
+                    except SkillError:
+                        plan = None
+                    if isinstance(plan, dict):
+                        confirm_plan = {"point": [int(plan["point"][0]), int(plan["point"][1])],
+                                        "bbox": plan.get("bbox"), "source": "template:go_teleport"}
+                if confirm_plan is None:
+                    step["reason"] = "confirm_button_missing"
+                    close_step = self._close_panel(frame2, frame2_size, panel)
+                    steps.append({"candidate": attempts, **close_step})
+                    self.wait(0.45)
+                    continue
+                step["confirm"] = {"point": confirm_plan["point"], "source": confirm_plan["source"]}
+                click_result = self.click_point(confirm_plan["point"], frame_size=frame2_size,
+                                                bbox=confirm_plan.get("bbox"), reference=frame2)
+                if isinstance(click_result, dict) and click_result.get("skipped"):
+                    step["confirm"]["click_skipped"] = click_result.get("reason")
+                    click_result = self.click_point(confirm_plan["point"], frame_size=frame2_size)
+                step["confirm"]["click"] = {
+                    key: (click_result or {}).get(key) for key in ("frame_point", "skipped", "reason")
+                    if isinstance(click_result, dict) and key in click_result
+                }
+                # Poll until the map closes (loading/unknown counts as leaving the map).
+                leave_deadline = min(self._deadline if self._deadline is not None else float("inf"),
+                                     self._now() + 12.0)
+                left_obs = None
+                last_category = "big_map"
+                while True:
+                    self._check_stop()
+                    probe = self.capture()
+                    probe_obs = self._observe_state(probe)
+                    last_category = self._category(probe_obs)
+                    probe_flags = self._flags(probe_obs)
+                    still_map = last_category == "big_map" or bool(probe_flags.get("in_big_map"))
+                    if (last_category == "main"
+                            or (not still_map and not probe_flags.get("closable"))):
+                        left_obs = probe_obs
+                        break
+                    if self._now() >= leave_deadline:
+                        break
+                    self.wait(0.4)
+                if left_obs is None:
+                    return SkillResult(False, tool,
+                                       f"已点击传送，但 12s 内仍停留在地图界面（{CATEGORY_LABELS.get(last_category, last_category)}）",
+                                       error="teleport_timeout",
+                                       data={"target": target, "region": region, "attempts": attempts,
+                                             "breadcrumb": crumb, "steps": steps},
+                                       next_hints=["检查是否出现确认弹窗、网络延迟或点击未生效；可先 ui.observe"])
+                remaining_budget = (self._deadline - self._now()) if self._deadline is not None else 1.0
+                if remaining_budget > 0.05:
+                    self.wait(min(1.0, remaining_budget))
+                final_category = last_category
+                try:
+                    final_frame = self.capture()
+                    final_category = self._category(self._observe_state(final_frame))
+                except SkillError:
+                    pass
+                label = crumb or title or target
+                return SkillResult(True, tool, f"已传送到 {label}",
+                                   data={"target": target, "region": region,
+                                         "title": title or None, "breadcrumb": crumb or None,
+                                         "marker": step["marker"], "attempts": attempts,
+                                         "final_category": final_category, "steps": steps})
+            step["matched"] = False
+            close_step = self._close_panel(frame2, frame2_size, panel)
+            steps.append({"candidate": attempts, **close_step})
+            if close_step.get("action") == "key:esc":
+                # ESC might close the whole map; the loop reopens it from main.
+                self.wait(0.45)
+            else:
+                self.wait(0.4)
+
+        return SkillResult(False, tool,
+                           f"在当前地图视野的 {attempts} 个候选中未找到与「{target}」匹配的传送点",
+                           error="target_not_found_in_view",
+                           data={"target": target, "region": region, "attempts": attempts,
+                                 "classes": classes, "steps": steps},
+                           next_hints=["目标可能在当前视野外；阶段一仅支持当前视野内的锚点，可移动/缩放地图后重试"])
+
+
+__all__ = [
+    "AUTHORITATIVE_PREFIX", "SKILL_TIMEOUT_DEFAULT", "SkillCall", "SkillError", "SkillResult",
+    "UiSkillRuntime", "breadcrumb_matches", "format_tool_message", "format_tool_result",
+]
+SKILL_TIMEOUT_DEFAULT = 30.0

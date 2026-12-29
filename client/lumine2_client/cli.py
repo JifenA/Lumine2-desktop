@@ -151,6 +151,24 @@ def prewarm_ui_ocr():
     return thread
 
 
+def ui_tool_switches(environ=None):
+    """Read the UI skill switches (LUMINE_UI_TOOLS / LUMINE_UI_DRY_RUN).
+
+    LUMINE_UI_TOOLS=0 (default) keeps the legacy click path unchanged; a
+    missing sidecar URL degrades to legacy mode with a warning instead of
+    stopping the client.
+    """
+    try:
+        from lumine2_client.env.ui_intent import ui_dry_run_enabled, ui_tools_enabled
+        from lumine2_client.env.ui_remote import remote_ui_service_url
+    except Exception:
+        return {"enabled": False, "dry_run": False, "url": None, "degraded": False}
+    enabled = ui_tools_enabled(environ)
+    url = remote_ui_service_url(environ)
+    return {"enabled": enabled, "dry_run": ui_dry_run_enabled(environ), "url": url,
+            "degraded": bool(enabled and not url)}
+
+
 def resolve_step_ms(server_config, environ=None):
     """Return the step duration: LUMINE_STEP_MS overrides /health step_ms."""
     env = os.environ if environ is None else environ
@@ -191,6 +209,13 @@ def run_evaluation(run_loop, argv=None):
         raise ValueError("Select a game window or supply --window-target HWND:PID for the Other game profile")
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
+    switches = ui_tool_switches()
+    if switches["enabled"] and switches["degraded"]:
+        print("[ui_tools] LUMINE_UI_TOOLS=1 but LUMINE_UI_URL is unset/disabled; "
+              "UI skills will stay off (legacy mode).", flush=True)
+    elif switches["enabled"]:
+        print(f"[ui_tools] requested (url={switches['url']}, "
+              f"dry_run={int(switches['dry_run'])})", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
     from lumine2_client.env.game_env import GeneralGameEnv
     from lumine2_client.env.log_overlay import game_log_overlay

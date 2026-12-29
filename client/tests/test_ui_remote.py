@@ -201,5 +201,88 @@ class RunLoopRemoteHelperTests(unittest.TestCase):
             self.assertIsNone(cli.prewarm_ui_ocr())
 
 
+class ToolEndpointTests(unittest.TestCase):
+    def _frame(self):
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy missing: {exc}")
+        return np.zeros((24, 48, 3), dtype=np.uint8)
+
+    def test_observe_posts_want_and_validates_payload(self):
+        session = _FakeSession({"ok": True, "ui": {"category": "big_map", "flags": {}},
+                                "map": {"is_big_map": True}, "frame_size": [1920, 1080]})
+        client = ui_remote.RemoteUiClient("http://10.0.0.2:8010", session=session)
+        data = client.observe(self._frame(), want=("state",), include_map=True, timeout=7.5)
+        url, payload, timeout = session.calls[0]
+        self.assertEqual(url, "http://10.0.0.2:8010/ui/observe")
+        self.assertEqual(payload["want"], ["state", "map"])
+        self.assertEqual(timeout, 7.5)
+        self.assertTrue(payload["image"])
+        self.assertEqual(data["ui"]["category"], "big_map")
+        self.assertIn("client_ms", data)
+
+        bad = ui_remote.RemoteUiClient("http://x", session=_FakeSession({"ok": True}))
+        with self.assertRaises(RuntimeError):
+            bad.observe(self._frame())
+
+    def test_map_markers_payload_and_validation(self):
+        markers = {"markers": [{"class": "teleport_waypoint", "point": [10, 20]}],
+                   "frame_size": [1920, 1080]}
+        session = _FakeSession(markers)
+        client = ui_remote.RemoteUiClient("http://x", session=session)
+        data = client.map_markers(self._frame(), classes=["teleport_waypoint", "domain"],
+                                  scales=(0.9, 1.1, 0.05), threshold=0.93, panel_open=True)
+        url, payload, _ = session.calls[0]
+        self.assertEqual(url, "http://x/map/markers")
+        self.assertEqual(payload["classes"], ["teleport_waypoint", "domain"])
+        self.assertEqual(payload["scales"], [0.9, 1.1, 0.05])
+        self.assertAlmostEqual(payload["threshold"], 0.93)
+        self.assertTrue(payload["panel_open"])
+        self.assertEqual(len(data["markers"]), 1)
+
+        # Minimal payload omits unset optional keys.
+        minimal = _FakeSession({"markers": []})
+        ui_remote.RemoteUiClient("http://x", session=minimal).map_markers(self._frame())
+        self.assertEqual(set(minimal.calls[0][1]), {"image"})
+
+        bad = ui_remote.RemoteUiClient("http://x", session=_FakeSession({"markers": "nope"}))
+        with self.assertRaises(RuntimeError):
+            bad.map_markers(self._frame())
+
+    def test_click_template_returns_plan_or_none(self):
+        session = _FakeSession({"ok": True, "template": "go_teleport",
+                                "plan": {"point": [1691, 1008], "bbox": [1630, 985, 1752, 1031],
+                                         "text": "go_teleport"}})
+        client = ui_remote.RemoteUiClient("http://x", session=session)
+        plan = client.click_template(self._frame(), "go_teleport", roi=(0, 0, 100, 100))
+        url, payload, _ = session.calls[0]
+        self.assertEqual(url, "http://x/ui/click_template")
+        self.assertEqual(payload["target"], "go_teleport")
+        self.assertEqual(payload["roi"], [0, 0, 100, 100])
+        self.assertEqual(plan["point"], [1691, 1008])
+        self.assertEqual(plan["frame_size"], [48, 24])
+        self.assertEqual(plan["bbox"], [1630, 985, 1752, 1031])
+        self.assertEqual(plan["template"], "go_teleport")
+
+        missing = ui_remote.RemoteUiClient("http://x", session=_FakeSession({"ok": False, "plan": None}))
+        self.assertIsNone(missing.click_template(self._frame(), "go_teleport"))
+        with self.assertRaises(ValueError):
+            client.click_template(self._frame(), "  ")
+
+    def test_capability_helpers(self):
+        health = {"ok": True, "capabilities": ["ui.locate", "ui.observe", "map.markers",
+                                               "ui.click_template"]}
+        self.assertEqual(ui_remote.service_capabilities(health),
+                         {"ui.locate", "ui.observe", "map.markers", "ui.click_template"})
+        self.assertEqual(ui_remote.missing_capabilities(health), [])
+        old = {"ok": True, "capabilities": ["ui.locate"]}
+        self.assertEqual(ui_remote.missing_capabilities(old),
+                         ["ui.observe", "map.markers", "ui.click_template"])
+        self.assertEqual(ui_remote.missing_capabilities(None),
+                         ["ui.observe", "map.markers", "ui.click_template"])
+        self.assertEqual(ui_remote.service_capabilities({"capabilities": "ui.observe"}), set())
+
+
 if __name__ == "__main__":
     unittest.main()

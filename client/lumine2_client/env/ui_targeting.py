@@ -19,8 +19,10 @@ to use it and fall back to the relative action when resolution fails.
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+import json
 import os
 import re
 import threading
@@ -192,6 +194,79 @@ def parse_ui_directives(thought: str) -> list[UiDirective]:
     for match in _PHRASE_RE.finditer(thought):
         add(match.group(1))
     return fallback
+
+
+_UI_CALL_RE = re.compile(r"<ui_call\b([^>]*?)(?:/>|>(.*?)</ui_call\s*>)", re.DOTALL | re.IGNORECASE)
+_UI_CALL_NAME_RE = re.compile(r"""name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.IGNORECASE)
+
+
+def _parse_ui_call_args(body: str) -> dict:
+    raw = (body or "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+        parsed = True
+    except Exception:
+        value, parsed = None, False
+    if parsed:
+        if isinstance(value, dict):
+            return {str(key): val for key, val in value.items()}
+        return {}
+    try:
+        value = ast.literal_eval(raw)
+    except Exception:
+        value = None
+    if isinstance(value, dict):
+        return {str(key): val for key, val in value.items()}
+    # Malformed JSON fallback: pull out the handful of keys skills understand.
+    args: dict = {}
+    match = (re.search(r"""["']?target["']?\s*[:=]\s*["']([^"']+)["']""", raw, re.IGNORECASE)
+             or re.search(r"""target\s*[:=]\s*([^\s,}\]]+)""", raw, re.IGNORECASE))
+    if match:
+        args["target"] = match.group(1).strip().strip("「」『』“”\"'")
+    match = re.search(r"""["']?region["']?\s*[:=]\s*["']([^"']+)["']""", raw, re.IGNORECASE)
+    if match:
+        args["region"] = match.group(1).strip().strip("「」『』“”\"'")
+    match = re.search(r"""["']?max_candidates["']?\s*[:=]\s*(\d+)""", raw, re.IGNORECASE)
+    if match:
+        args["max_candidates"] = int(match.group(1))
+    return args
+
+
+def parse_ui_calls(text: str, *, source: str = "ui_call") -> list:
+    """Parse ``<ui_call name="map.teleport">{...}</ui_call>`` from a thought.
+
+    Tolerant by design: single-quoted / Python-literal / malformed JSON bodies
+    still yield a call (with ``target`` recovered by regex) so the runtime can
+    report a useful failure instead of silently doing nothing.
+    """
+    if not text:
+        return []
+    from lumine2_client.env.ui_skills import SkillCall
+
+    calls = []
+    seen = set()
+    for match in _UI_CALL_RE.finditer(str(text)):
+        attrs = match.group(1) or ""
+        name_match = _UI_CALL_NAME_RE.search(attrs)
+        if not name_match:
+            continue
+        name = next((group for group in name_match.groups() if group), "").strip()
+        if not name:
+            continue
+        args = _parse_ui_call_args(match.group(2) or "")
+        key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True, default=str))
+        if key in seen:
+            continue
+        seen.add(key)
+        calls.append(SkillCall(name, args, source))
+    return calls
 
 
 def _text_score(target_key: str, candidate_key: str) -> float:

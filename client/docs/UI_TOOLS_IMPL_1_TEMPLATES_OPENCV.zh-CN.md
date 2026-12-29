@@ -474,4 +474,20 @@ resume_inference_with(frame, tool_text)   # 工具调用轮不走 refresh_action
   - 面板 OCR（真实 HTTP + JPEG92 + RapidOCR）输出：`title=传送锚点`、`breadcrumb=璃月地中之盐`、`confirm=传送` [point 1691,1008]、`close=X` [point 1878,37]（全屏 OCR 约 8–10s，是当前瓶颈，M3 可改为面板 ROI OCR 或换 OCR 后端）。
   - `POST /ui/click_template` `page_close_white` → point (1843,48)；别名「传送按钮」→ `go_teleport`；未知目标返回 `no_template`。
 - **测试**：新增 `server/tests/test_ui_assets.py`、`test_ui_state.py`、`test_ui_map.py`（含 TestClient 接口测试）与 `server/tests/data/ui/map_panel_ocr.json`；`python -m unittest tests.test_ui_assets tests.test_ui_state tests.test_ui_map tests.test_ui_perception` 共 **34 tests OK**；依赖本地模板与截图样本的用例在缺失时自动 skip。
-- **未做（M3+）**：客户端 `ui_remote`/`ui_skills`（`ui.observe`/`ui.return_main`/`map.teleport`）、`run.py` 技能门控与 `<tool_result>` 回灌、远程 probe；`/ui/observe` 的 `texts/panel` 路径尚未做面板 ROI OCR 优化。
+- **M3+**：客户端 `ui_remote`/`ui_skills`、`run.py` 技能门控与 `<tool_result>` 回灌已在 M3–M4 完成（见第 10 节）；远程 probe 暂缓。`/ui/observe` 在仅请求 `panel`（不含 `texts`）时改为只 OCR 右侧面板 ROI（自 x=1300/1920 起裁剪，保留 JPEG 下可检出的关闭 X），真实 sidecar 实测 1.6–6.5s（整屏约 9.6s），字段 title/breadcrumb/confirm/close 均正确；新增 2 个单测。
+
+## 10. 实现状态（2026-12-29，M3–M4 已完成；M5 远程实测暂缓）
+
+- **M3 客户端**：
+  - `client/lumine2_client/env/ui_remote.py`：新增 `observe()`、`map_markers()`、`click_template()`（最小 schema 校验、`frame_size` 回填、`roi` 透传）与 `service_capabilities` / `missing_capabilities` 能力检查；旧 `locate` 不变。
+  - `client/lumine2_client/env/ui_names.py`：`normalize_name`（去空白/标点 + OCR 形近字 `REGION_ALIASES`）与 `name_matches`（互含 1.0，否则 `SequenceMatcher >= 0.72`）。
+  - `client/lumine2_client/env/ui_skills.py`：`SkillCall`/`SkillResult`/`UiSkillRuntime`，基础动作 `capture/press/click_point/wait/wait_stable/observe/find_template_plan`；技能 `ui.observe`、`ui.return_main`（模板关闭/取消优先、对话空格、unknown ESC，6 次失败返回 `return_main_failed`）、`map.teleport`（开图 → 每次重新 `map_markers` 按屏幕中心排序 → 点锚点 → `observe(want=["state","panel"])` 面包屑比对 → 不匹配点面板 X 换下一个 → 匹配点 `confirm`（缺失回退 `go_teleport` 模板）→ 轮询离开地图 → 返回 `final_category`）；`dry_run` 完全不注入输入；焦点丢失/远端失败/超时均转为 `SkillResult`；`format_tool_result`/`format_tool_message`。
+  - `client/lumine2_client/env/ui_targeting.py`：新增 `parse_ui_calls`（容忍单引号/Python 字面量/代码块/畸形 JSON 抓 `target`、自闭合标签、去重）。
+  - `client/lumine2_client/env/ui_intent.py`：`ui_tools_enabled/ui_dry_run_enabled`、保守的 `route_instruction`（`map.teleport`/`ui.return_main`/`ui.observe`，过滤非地名指令）、`UI_TOOL_PROMPT_SECTION`。
+- **M4 集成**：
+  - `client/lumine2_client/model/inference.py`：`infer_action(..., user_text=...)`，把工具结果与“上一步动作被打断”提示合并为**单条 text part**（服务端只保留最后一个 text part）。
+  - `client/lumine2_client/run.py`：启动指令路由（第一次模型请求前执行技能）；`LUMINE_UI_TOOLS=1` 且 sidecar 能力齐全时启用（否则打印 `[ui_tools] disabled...` 并保持旧 `/ui/locate`）；思考中 `<ui_call>` 在双方 worker 空闲时同步执行，技能轮 `action_status="discarded"/discard_reason="ui_skill_call"`，不执行模型动作、不设 `refresh_pending`、不请求 `refresh_action`；技能后 `after_frame_id=last_frame_id` 取新帧，下一请求带 `user_text=<tool_result>`；`observations` 记录 `ui_skill`。
+  - `client/lumine2_client/cli.py`：`ui_tool_switches()` + 启动状态/降级警告；`docs/CONFIGURATION*.md` 增补 F 节开关、用法与回滚。
+- **测试**：新增 `client/tests/test_ui_skills.py`（20 例：return_main 各状态/dry-run/失败、map.teleport 跳过不匹配面板/模板回退/未找到/焦点丢失/远端失败/对话拒绝）、`test_ui_intent.py`（路由正反例、`parse_ui_calls` 容错、名称匹配）、`test_ui_remote.py` 扩充（新接口与能力检查）、`test_ui_tools_loop.py`（离线 stub 模型 E2E：启动指令→技能→`<tool_result>` 回灌→模型 `<ui_call>`→二次技能→无 `refresh_action`；旧 sidecar 降级；默认关闭）；`D:/Python312/python.exe -m unittest` 全部通过（见工作日志汇总）。
+- **补充验证（本机）**：真实 8010 sidecar 上 `RemoteUiClient.observe/map_markers/click_template` 冒烟通过（地图帧 → `big_map`、zoom_ratio 0.5、24 个锚点、`page_close_white` → (1843,48)；面板帧 → `传送锚点 / 璃月地中之盐 / 传送 [1692,1007] / X [1877,35]`）；真实 8000 服务在默认配置下接受“工具结果 + 新截图”的单条 text part 请求并返回 HTTP 200 与合法动作块（4.3s，未触发思考，服务保持健康）。
+- **未做（M5）**：klvf-16 远程 probe（`--dry-run`、`--observe-map-panel`、真实传送需用户同意）暂缓。

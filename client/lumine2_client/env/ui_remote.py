@@ -15,6 +15,7 @@ import time
 
 UI_URL_ENV = "LUMINE_UI_URL"
 _DISABLED_VALUES = {"0", "false", "off", "no"}
+TOOL_CAPABILITIES = ("ui.observe", "map.markers", "ui.click_template")
 
 
 def remote_ui_service_url(environ=None):
@@ -84,10 +85,99 @@ class RemoteUiClient:
         data.setdefault("client_ms", round((time.perf_counter() - started) * 1000.0, 1))
         return data
 
+    def _post(self, path: str, payload: dict, timeout=None) -> dict:
+        started = time.perf_counter()
+        response = self._session_or_create().post(
+            self.base_url + path, json=payload,
+            timeout=timeout if timeout is not None else self.timeout)
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"UI service returned invalid JSON for {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"UI service returned an unexpected payload for {path}")
+        data.setdefault("client_ms", round((time.perf_counter() - started) * 1000.0, 1))
+        return data
+
+    def observe(self, frame, *, want=("state",), include_map: bool = False,
+                timeout=None) -> dict:
+        """POST /ui/observe: classify the UI scene, bag tab and map state."""
+        wants = [str(item) for item in (want or ("state",))]
+        if not wants:
+            wants = ["state"]
+        if include_map and "map" not in wants:
+            wants.append("map")
+        data = self._post("/ui/observe",
+                          {"image": self.encode_frame(frame), "want": wants}, timeout)
+        if not isinstance(data.get("ui"), dict) or not isinstance(data["ui"].get("category"), str):
+            raise RuntimeError("UI service returned an unexpected observe payload")
+        return data
+
+    def map_markers(self, frame, *, classes=None, scales=None, threshold=None,
+                    panel_open: bool = False, timeout=None) -> dict:
+        """POST /map/markers: detect big-map pins on the current frame."""
+        payload = {"image": self.encode_frame(frame)}
+        if classes:
+            payload["classes"] = [str(item) for item in classes]
+        if scales is not None:
+            payload["scales"] = [float(value) for value in scales]
+        if threshold is not None:
+            payload["threshold"] = float(threshold)
+        if panel_open:
+            payload["panel_open"] = True
+        data = self._post("/map/markers", payload, timeout)
+        if not isinstance(data.get("markers"), list):
+            raise RuntimeError("UI service returned an unexpected markers payload")
+        return data
+
+    def click_template(self, frame, target, *, roi=None, timeout=None) -> dict | None:
+        """POST /ui/click_template: locate one UI template and return its plan."""
+        name = str(target or "").strip()
+        if not name:
+            raise ValueError("template target must not be empty")
+        payload = {"image": self.encode_frame(frame), "target": name}
+        if roi is not None:
+            payload["roi"] = [int(value) for value in roi]
+        data = self._post("/ui/click_template", payload, timeout)
+        plan = data.get("plan")
+        if not isinstance(plan, dict):
+            return None
+        plan = dict(plan)
+        point = plan.get("point")
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise RuntimeError("UI service returned a click_template plan without a point")
+        plan["point"] = [int(point[0]), int(point[1])]
+        if plan.get("bbox") is not None:
+            plan["bbox"] = [int(value) for value in plan["bbox"]]
+        if not plan.get("frame_size"):
+            plan["frame_size"] = [int(frame.shape[1]), int(frame.shape[0])]
+        else:
+            plan["frame_size"] = [int(value) for value in plan["frame_size"]]
+        if "template" not in plan and data.get("template"):
+            plan["template"] = data["template"]
+        return plan
+
     def health(self, timeout: float = 3.0) -> dict:
         response = self._session_or_create().get(self.base_url + "/health", timeout=timeout)
         response.raise_for_status()
         return response.json()
+
+
+def service_capabilities(health) -> set[str]:
+    """Capability names advertised by a sidecar /health payload."""
+    if not isinstance(health, dict):
+        return set()
+    raw = health.get("capabilities") or []
+    if not isinstance(raw, (list, tuple, set)):
+        return set()
+    return {str(item) for item in raw}
+
+
+def missing_capabilities(health, required=TOOL_CAPABILITIES) -> list[str]:
+    """Capabilities required by the client UI skills but missing on the sidecar."""
+    have = service_capabilities(health)
+    return [name for name in required if name not in have]
 
 
 def plan_from_locate_response(response: dict, directives) -> tuple[dict | None, dict]:

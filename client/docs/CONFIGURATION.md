@@ -253,3 +253,22 @@ The system prompt has two parts:
 After joining them, `<instruction>` is replaced with the task objective and `<history_rounds>` with the server's `reasoning_history_rounds`.
 
 **Adding or customizing prompts:** To add a new game, copy an existing file in `prompts/games/` to `prompts/games/<game>_en.txt` (or `_cn.txt`) and adapt its controls and gameplay section. We recommend matching the system prompt language to the game's in-game language. You can also freely customize or expand any system prompt—for example, by adding game-specific knowledge, mechanics, tips, or strategies—to steer the agent's behavior and improve its performance.
+
+<a id="ui-tools"></a>
+
+## F. UI Skill Tools (`LUMINE_UI_TOOLS`, stage 1 M3–M4)
+
+Stage 1 wires deterministic menu skills (`ui.observe`, `ui.return_main`, `map.teleport`) into the client reasoning loop. Everything is off by default so the legacy path is unchanged.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LUMINE_UI_URL` | unset | 8010 perception sidecar URL (e.g. `http://192.168.0.30:8010`); when unset UI clicks use local OCR and UI skills stay disabled with a warning |
+| `LUMINE_UI_TOOLS` | `0` | `1` enables UI skills, `<ui_call>` parsing, instruction routing and `<tool_result>` feedback; requires sidecar `/health.capabilities` to include `ui.observe`, `map.markers`, `ui.click_template`, otherwise the client degrades to `/ui/locate` only |
+| `LUMINE_UI_DRY_RUN` | `0` | `1` logs intended keys/clicks without injecting any input |
+| `LUMINE_UI_CLICK` | `1` | legacy text/icon click switch; `0` also disables the sidecar connection |
+
+**Usage**: import templates first (`python tools/import_bettergi_assets.py`), start the 8010 sidecar, set `LUMINE_UI_URL` + `LUMINE_UI_TOOLS=1` (optionally `LUMINE_UI_DRY_RUN=1`), then launch the client. Startup instructions such as “传送到地中之盐的传送锚点” / “回到主界面” / “看看现在是什么界面” run the matching skill before the first model request; thoughts containing `<ui_call name="map.teleport">{"target":"地中之盐"}</ui_call>` trigger skills later. After a skill, the client captures a fresh frame and sends one text part `<tool_result name="..." ok="true|false">{...}</tool_result>` (prefixed with an authoritative note) together with the image as the next user message. Tool-call rounds discard the model action and do not request an action-only refresh. Look for `[ui_tools]` / `[ui_skill]` in stdout and `ui_skill` / `ui_skill_calls` in `execution_data/*.jsonl`.
+
+**Rollback**: unset or set `LUMINE_UI_TOOLS=0` to return to the legacy `<ui_click>/<ui_look>` + `/ui/locate` path. An old sidecar without the new endpoints prints `[ui_tools] disabled: sidecar lacks ...` and keeps running in legacy mode.
+
+**Limits**: `map.teleport` only handles pins visible in the current map view (zoom/drag routing is stage 3); panel recognition uses full-screen OCR (several seconds; default skill timeout 30s); template assets are imported locally and are not committed.

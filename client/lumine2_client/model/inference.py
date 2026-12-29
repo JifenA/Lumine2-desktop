@@ -49,14 +49,22 @@ def error_details(exc, phase):
 
 def infer_action(model_client, frame, instruction, system_message,
                  observation_index, process_frame, parse_output, *,
-                 previous_action_interrupted=False, refresh_action=False):
-    """Return an action and its log record; only the caller writes the log."""
+                 previous_action_interrupted=False, refresh_action=False,
+                 user_text=None):
+    """Return an action and its log record; only the caller writes the log.
+
+    ``user_text`` carries client tool feedback (``<tool_result>``) and is merged
+    with the interruption note into ONE text part: the server keeps only the
+    last text part of a user message.
+    """
     started = time.perf_counter()
     record = {"observation_index": observation_index, "instruction": instruction,
               "processed_frame": None, "raw_output": None,
               "request_started_at_unix": None, "response_received_at_unix": None,
               "inference_started_monotonic": started,
               "inference_started_at_unix": time.time()}
+    if user_text:
+        record["tool_user_text"] = str(user_text)
     phase = "preprocess"
     try:
         frame_input = getattr(model_client, "frame_input", None)
@@ -64,9 +72,14 @@ def infer_action(model_client, frame, instruction, system_message,
         record["processed_frame"] = processed
         content = [{"type": "image_url", "image_url": processed}] if isinstance(processed, bytes) else (
             [{"type": "image_url", "image_url": f"data:image/jpeg;base64,{processed}"}] if processed else [])
+        text_parts = []
         if previous_action_interrupted:
-            content.append({"type": "text", "text": "The previous predicted action was skipped or "
-                            "interrupted. Base the next action on the current screenshot."})
+            text_parts.append("The previous predicted action was skipped or "
+                              "interrupted. Base the next action on the current screenshot.")
+        if user_text:
+            text_parts.append(str(user_text))
+        if text_parts:
+            content.append({"type": "text", "text": "\n\n".join(text_parts)})
         phase = "request"
         record.update(request_started_at_unix=time.time(),
                       request_started_monotonic=time.perf_counter())

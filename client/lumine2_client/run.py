@@ -204,6 +204,12 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     ui_enabled = False
     ui_look_model = False
     ui_remote = None
+    ui_tools = False
+    ui_dry_run = False
+    skill_runtime = None
+    ui_route = None
+    parse_ui_calls = None
+    format_tool_message = None
     try:
         from lumine2_client.env.ui_targeting import (
             RapidOcrEngine, UI_CLICK_PROMPT_SECTION, parse_ui_directives,
@@ -232,6 +238,43 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
         print(f"[ui_click] perception mode: {mode}", flush=True)
         system_prompt = system_prompt + UI_CLICK_PROMPT_SECTION
 
+    # Client-side UI skills (LUMINE_UI_TOOLS=1) require the sidecar's stage-1
+    # endpoints.  An older sidecar without them only disables skills; the
+    # existing /ui/locate click path keeps working.
+    if ui_remote is not None:
+        try:
+            from lumine2_client.env.ui_intent import (
+                UI_TOOL_PROMPT_SECTION, route_instruction, ui_dry_run_enabled, ui_tools_enabled,
+            )
+            from lumine2_client.env.ui_remote import missing_capabilities
+            from lumine2_client.env.ui_skills import UiSkillRuntime, format_tool_message as _tool_message
+            from lumine2_client.env.ui_targeting import parse_ui_calls as _parse_ui_calls
+            if ui_tools_enabled():
+                try:
+                    health = ui_remote.health()
+                except Exception as exc:
+                    health = None
+                    print(f"[ui_tools] disabled: sidecar health check failed: "
+                          f"{type(exc).__name__}: {exc}", flush=True)
+                if health is not None:
+                    missing = missing_capabilities(health)
+                    if missing:
+                        print(f"[ui_tools] disabled: sidecar lacks {', '.join(missing)}; "
+                              f"falling back to /ui/locate only", flush=True)
+                    else:
+                        ui_tools = True
+                        ui_dry_run = ui_dry_run_enabled()
+                        skill_runtime = UiSkillRuntime(
+                            game, ui_remote, dry_run=ui_dry_run,
+                            logger=lambda message: print(message, flush=True))
+                        ui_route = route_instruction
+                        parse_ui_calls = _parse_ui_calls
+                        format_tool_message = _tool_message
+                        system_prompt = system_prompt + UI_TOOL_PROMPT_SECTION
+                        print(f"[ui_tools] enabled dry_run={ui_dry_run}", flush=True)
+        except Exception as exc:  # optional skills must never block legacy UI clicks
+            print(f"[ui_tools] disabled: {type(exc).__name__}: {exc}", flush=True)
+
     instruction = args.instruction
 
     inference_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-inference")
@@ -250,6 +293,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
     invalid_actions = 0
     recovery_record = None
     retry = RetryBackoff()
+    pending_tool_text = None
+    pending_tool_meta = None
+    pending_skills = []
     started = time.perf_counter()
 
     def flush_records():
@@ -269,6 +315,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
 
     def submit_observation():
         nonlocal requests, fresh_from, after_frame_id, action_interrupted, refresh_pending
+        nonlocal pending_tool_text, pending_tool_meta
         game._check_stop()
         obs, metadata = game.observe(after_frame_id=after_frame_id)
         captured = metadata["observation_captured_monotonic"]
@@ -278,10 +325,17 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             fresh_from = requests
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction,
                                       previous_action_interrupted=action_interrupted)
+        tool_text = pending_tool_text
+        tool_meta = pending_tool_meta
+        pending_tool_text = pending_tool_meta = None
+        if tool_meta is not None:
+            observations[requests]["ui_skill"] = tool_meta
         if ui_enabled:
             ui_frames[requests] = obs
         options = {"previous_action_interrupted": action_interrupted}
-        if refresh_pending:
+        if tool_text:
+            options["user_text"] = tool_text
+        elif refresh_pending:
             options["refresh_action"] = True
         future = inference_executor.submit(
             infer_action, model_client, obs,
@@ -352,6 +406,20 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
         return thought, action, record
 
     try:
+        # Route an obvious startup menu instruction (e.g. 传送到地中之盐) to a
+        # deterministic skill before the first model request; its result is
+        # attached to that request as the authoritative <tool_result>.
+        initial_call = ui_route(instruction) if (ui_tools and ui_route is not None and instruction) else None
+        if initial_call is not None and skill_runtime is not None:
+            result = skill_runtime.run(initial_call)
+            pending_tool_text = format_tool_message(result)
+            pending_tool_meta = {"name": initial_call.name, "args": dict(initial_call.args or {}),
+                                 "source": "intent", "result": result.as_dict()}
+            refresh_pending = False
+            action_interrupted = False
+            if skill_runtime.last_frame_id is not None:
+                after_frame_id = skill_runtime.last_frame_id
+
         pending, pending_window = submit_observation()
         while True:
             # Pump foreground transitions even when no batch currently owns the input.
@@ -368,8 +436,14 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                 pending = None
                 ui_plan = None
                 ui_frame = ui_frames.pop(record["observation_index"], None) if ui_enabled else None
-                if (ui_enabled and ui_frame is not None and "error" not in record and action
-                        and not record.get("action_refresh_required")):
+                tool_call = None
+                if ui_tools and "error" not in record and parse_ui_calls is not None:
+                    calls = parse_ui_calls(record.get("thought") or "")
+                    if calls:
+                        tool_call = calls[0]
+                        record["ui_skill_calls"] = [call.as_dict() for call in calls]
+                if (ui_enabled and tool_call is None and ui_frame is not None and "error" not in record
+                        and action and not record.get("action_refresh_required")):
                     thought_text = record.get("thought") or ""
                     directives = parse_ui_directives(thought_text)
                     if any(d.kind in ("click", "look") for d in directives):
@@ -443,7 +517,15 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                             print(f"[{tag}] fallback ({reason}): "
                                   f"thought={thought_text[:80]!r}", flush=True)
                 # A failed request must not insert a timed six-frame empty action.
-                if "error" not in record and action:
+                if tool_call is not None:
+                    # The thought asked for a deterministic UI skill.  Drop this
+                    # model action (not queued, not executed), do NOT request an
+                    # action-only refresh, and run the skill once inputs are idle.
+                    record.update(action_status="discarded", discard_reason="ui_skill_call")
+                    pending_skills.append(tool_call)
+                    print(f"[ui_skill] queued tool call {tool_call.name} "
+                          f"args={tool_call.args} from {tool_call.source}", flush=True)
+                elif "error" not in record and action:
                     invalid_actions = 0
                     retry.reset()
                     reason = ("refresh_after_reasoning" if record.get("action_refresh_required")
@@ -481,6 +563,19 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                 pending_window = None
 
             if pending is None and executing is None:
+                if pending_skills and skill_runtime is not None:
+                    # Both workers are idle: safe to own the input for a skill.
+                    call = pending_skills.pop(0)
+                    result = skill_runtime.run(call)
+                    pending_tool_text = format_tool_message(result)
+                    pending_tool_meta = {"name": call.name, "args": dict(call.args or {}),
+                                         "source": call.source, "result": result.as_dict()}
+                    # A skill round must never trigger an action-only refresh:
+                    # the model needs to think about the <tool_result> next.
+                    refresh_pending = False
+                    action_interrupted = False
+                    if skill_runtime.last_frame_id is not None:
+                        after_frame_id = max(after_frame_id or 0, skill_runtime.last_frame_id)
                 if queued is not None:
                     _, record, window, _ = queued
                     reason = discard_reason(record, window)
