@@ -48,5 +48,5 @@ include = ["sash*"]
 [tool.setuptools.package-data]
 # The trained system prompt and draft vocabularies, and the CUDA/C++ sources
 # that torch.utils.cpp_extension compiles at runtime.
-sash = ["assets/*"]
+sash = ["assets/*", "ui_templates/*"]
 "sash.kernels" = ["*.cu", "*.cpp"]

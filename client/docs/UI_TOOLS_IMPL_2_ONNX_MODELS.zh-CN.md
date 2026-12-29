@@ -1,0 +1,258 @@
+# 阶段二：接入 BetterGI 模型资源（Assets/Model）· 代码修改大纲
+
+> 对应分级：**拿到 BetterGI release 的模型资源后就能做（Assets/Model）**
+> 前置：阶段一（`ui.observe` 场景/背包页签识别、模板点击、`ui_skills` 框架、`<tool_result>` 回灌）
+> 范围：物品图标 ONNX 识别（`ItemV2/item.onnx` 或 `Item/gridIcon.onnx`）、数量裁剪 OCR（`GridItemCountRecognizer` 移植）、物品元数据（页/排序/别名）、背包网格扫描技能 `bag.scan` / `bag.count` / `bag.find`、可选头像识别 `avatar.onnx`、可选 PP-OCRv6。
+> 不包含：地图瓦片定位、自定义 YOLO、任务技能扩展（阶段三）。
+
+## 1. 资源与依赖准备
+
+### 1.1 需要从 BetterGI release 包获取的文件（git 仓库没有）
+
+| 模型/数据 | release 内路径 | 输入/输出（C# 实现为准） | 用途 |
+| --- | --- | --- | --- |
+| 物品 embedding | `Assets/Model/ItemV2/item.onnx` | 输入 `input_image` `[1,3,125,125]` float32；输出含 `embedding`（L2 归一化后与原型余弦） | `ItemRecognizer` 主模式 |
+| 物品原型 + 元数据 | `Assets/Model/ItemV2/item.csv` | 表头含 `item_name`、`item_class_id`、`quality_level`、`embedding`（base64 float32 小端），另有 `page`、`sort_order`、`aliases`（`ItemMetadataCache` 用，`|` 分隔别名） | 原型矩阵 + 页/排序/别名 |
+| 网格图标模型 | `Assets/Model/Item/gridIcon.onnx` + `Assets/Model/Item/items.csv` | 输入 `input_image` `[1,3,125,125]`，归一化 `1/255`、RGB；输出 `results[0]` 特征（欧氏距离 <10 判命中）、`results[2]` 星级；模型元数据 `prefix_list`；CSV：第 1 列名称 + 第 2 列 base64 float32（约 918 条） | `GridIconRecognizer` 备选模式 |
+| 头像模型 | `Assets/Model/AvatarGridIcon/avatar.onnx` + `avatar.csv` | 头像 115×115、元素 48→64 裁剪；原型 CSV 含角色名/元素/embedding | 阶段二可选：队伍/角色网格 |
+| OCR v6（可选） | `Assets/Model/PaddleOCR/Det/V6/.../slim.onnx`、`Rec/V6/.../slim.onnx` | PP-OCRv6 det+rec | 替换/对比 RapidOCR（当前先保留 RapidOCR） |
+| 小地图分类（阶段三） | `Assets/Model/Map/minimap_classify.onnx` | — | 暂不使用 |
+
+> 版本绑定：把 release 版本号/文件 md5 写进 `manifest`，升级模型时重跑导入和回放测试，避免 `item.csv` 与 `item.onnx` 不配套。
+
+### 1.2 依赖与目录
+
+- `onnxruntime`：确认 `server/.venv-windows` 已装（当前已存在），并在 `server/pyproject.toml` 正式声明；默认 **CPUExecutionProvider**（图标模型很小，避免与 8000 的 Lumine2 抢显存）；可选 `LUMINE_ONNX_PROVIDER=cpu|cuda|dml`，GPU 需装 `onnxruntime-gpu` 且启动前设置 `CUDA_VISIBLE_DEVICES`/显存上限。
+- 模型目录：`server/sash/ui_assets/models/bettergi/`（不提交，由脚本导入）；可用 `LUMINE_UI_MODELS_DIR` 覆盖。
+- 导入脚本 `tools/import_bettergi_models.py --src <BetterGI 解压目录>/Assets/Model --out server/sash/ui_assets/models/bettergi --verify`：
+  - 复制上表文件，生成 `manifest.json`（release 版本、文件 md5/size、`recognizer_default`）；
+  - `--verify` 用 onnxruntime 创建 session，检查输入/输出名（`input_image`、`embedding` 等）与 CSV 行数、字段齐全；
+  - 缺文件时打印可执行的下载说明；不让服务启动失败。
+
+## 2. 改动文件总览
+
+| 文件 | 类型 | 内容 |
+| --- | --- | --- |
+| `tools/import_bettergi_models.py` | 新增 | 导入/校验模型与 CSV，写 manifest |
+| `server/sash/ui_assets/models/bettergi/` | 新增（gitignore） | 模型与 CSV 本地副本 |
+| `server/sash/item_recognizer.py` | 新增 | `ItemIconRecognizer`（ItemV2 余弦 + GridIcon 距离）、`AvatarIconRecognizer`、CSV 解析、缓存、`recognize(icon_bgr) -> TopK` |
+| `server/sash/grid_scan.py` | 新增 | 页面网格几何（`GridParams` 移植）、格子枚举（轮廓/标定两种）、`GridItemCountRecognizer` 移植、单帧扫描 `scan_frame()` |
+| `server/sash/bag_meta.py` | 新增 | 移植 `ItemMetadataCache`：物品名/别名 → 页、sort_order、别名组 |
+| `server/sash/ui_service.py` | 修改 | 新增 `POST /bag/scan_frame`、`POST /bag/meta`、`POST /bag/recognize_icon`（调试）；`/health` 报告模型/识别器状态；lifespan 预热 |
+| `server/sash/ui_perception.py` | 修改（小） | OCR 无检测器调用封装 `ocr_rec_only(image)`（复用 RapidOCR，`use_det=False, use_cls=False, use_rec=True`），供数量识别使用 |
+| `client/lumine2_client/env/ui_remote.py` | 修改 | `bag_scan_frame()`、`bag_meta()` |
+| `client/lumine2_client/env/bag_skills.py` | 新增 | `bag.scan`、`bag.count`、`bag.find` 技能状态机（注册到阶段一 `UiSkillRuntime`） |
+| `client/lumine2_client/env/ui_skills.py` | 修改 | 注册 bag 技能；共享 `open_bag(page)` / 切页 / 滚动 / 详情校验辅助 |
+| `client/lumine2_client/env/ui_intent.py` | 修改 | 增“背包扫描/查数量/找物品”指令路由（配合阶段一） |
+| `server/tests/test_item_recognizer.py`、`test_grid_scan.py`、`test_bag_meta.py`、`test_bag_scan_api.py` | 新增 | 离线单测 + `bag_frame.png` 回放 |
+| `client/tests/test_bag_skills.py` | 新增 | 假 GameEnv + 桩 sidecar 的背包技能测试 |
+| `client/docs/UI_SKILLS.md` | 修改 | 工具结果 `summary` 格式、置信度与回退策略说明 |
+
+## 3. 服务端详细设计
+
+### 3.1 `item_recognizer.py`
+
+```python
+@dataclass(frozen=True)
+class IconPrediction:
+    name: str
+    score: float            # ItemV2: cosine；GridIcon: -distance（保留原始 distance 字段）
+    quality_level: int      # 圣遗物稀有度，非圣遗物 -1
+    candidates: list[tuple[str, float]]  # top-k（k=3~5）
+
+class ItemIconRecognizer:
+    INPUT_SIZE = 125
+    THRESHOLD_ITEM = 0.75
+    def __init__(self, models_dir: Path, *, mode="item", provider="cpu", top_k=3)
+    def recognize(self, icon_bgr: np.ndarray) -> IconPrediction | None
+    def warmup(self) -> None
+```
+
+- **ItemV2 模式**（默认）：
+  - 预处理对齐 C#：`cv2.resize(icon, (125,125))` → BGR→RGB → `(x/127.5 - 1.0)` → NCHW float32（等价 `BlobFromImage(scale=1/127.5, mean=127.5, swapRB=True)`）。
+  - `session.run(None, {"input_image": tensor})`，按输出名取 `embedding`；L2 归一化。
+  - 原型矩阵：从 `item.csv` 读 `embedding`（`base64.b64decode` → `np.frombuffer(..., dtype='<f4')`）后逐行 L2 归一化，堆成 `[N,D]` 矩阵；`scores = protos @ feat`，取 top-k。`score >= 0.75` 才算识别成功，否则返回 `None`（保留 candidates 供上层选择/detail OCR）。
+  - CSV 解析：用 `csv.reader`（`quotechar='"'`），列名大小写不敏感找 `item_name/item_class_id/quality_level/embedding/page/sort_order/aliases`；`item_class_id` 以 `relic:` 开头视为圣遗物；空/非法行跳过并计数；启动时校验向量维度一致。
+  - 别名/展示名：`item_name` 为展示名，`aliases` 在 `bag_meta.py` 中建反查索引。
+- **GridIcon 模式**（`LUMINE_UI_RECOGNIZER=grid`）：
+  - 预处理 `1/255`、RGB、NCHW；输入名同为 `input_image`；特征取 `results[0]`（按输出顺序）；最近邻欧氏距离 `< 10` 取最小距离原型；`results[2]` argmax 为星级；`prefix_list` 从模型 metadata 读取（onnxruntime `session.get_modelmeta().custom_metadata_map`）。
+- **预热**：空 125×125 图跑一次；`/health` 暴露 `recognizer: {"mode":"item","prototypes":N,"dim":D,"loaded":true}`。
+- **性能**：批量接口 `recognize_many(list[icon])`，一次 batch 或循环；单张 125×125 在 CPU 上应 < 10ms；原型矩阵常驻内存（N×D float32，约几 MB）。
+
+### 3.2 `grid_scan.py`
+
+#### 网格几何（移植 `GridParams` / `GridScreen`）
+
+- 1080p 参考 ROI（来自 BetterGI `GridParams.cs`）：
+  | 页面 | ROI (x,y,w,h) | 列数 | 备注 |
+  | --- | --- | --- | --- |
+  | Weapons / CharacterDevelopmentItems / Food / Materials / Gadget / Quest / PreciousItems / Furnishings | (106,110,1171,845) | 8 | 5 行可见（本机实测 117→124 宽、146.3 步长、120 起点；导出为 `CalibratedGrid` 覆盖值） |
+  | Artifacts | (106,162,1171,783) | 8 | 首行 y 偏移不同 |
+  | ArtifactSalvage | (48,106,1267,768) | 9 | 圣遗物分解页 |
+  | Crafting | (45,175,705,780) | 5 | 合成台材料页 |
+  | PartySetupCharacters | (24,86,766,743) | 5 | 队伍配置页 |
+- 按 `scale = frame_w / 1920` 缩放 ROI；支持两种格子枚举：
+  1. **标定网格**（默认，来自背包实测）：`x0=117, sx=146.3, w=124; y0=120, sy=175.25, h=124`，8 列 × 可见 5 行；按页面/分辨率偏移可由 manifest 覆盖（稳定、快）；
+  2. **轮廓检测**（移植 `GridScreen.GetGridItems`）：HSV/亮度掩膜 → 外轮廓 → 宽度过滤 → 排序；在换分辨率/新页面时兜底。
+- 每格裁剪：`icon = cell[0:w, 0:h]`，数量条 `count_strip = cell[0:w, h-2 : h+32]`（沿用背包实测；实际按格子高度比例参数化）。
+
+#### 数量识别（移植 `GridItemCountRecognizer`）
+
+- 参数默认：`Scale=3, MaxSaturation=140, MaxValue=210, MinComponentArea=20, MinComponentHeight=12, MinComponentBottomRatio=0.55, NarrowOneMaxAspectRatio=0.45, SevenMinAspectRatio=0.65, NormalizedHeight=48, VerticalPadding=6`。
+- 步骤：
+  1. `crop_count_area(item, scale=3)` 放大；
+  2. 转 HSV，`inRange((0,0,0),(180,140,210))` 提取深灰数字；
+  3. `findContours` 外轮廓 → `boundingRect` → 过滤宽>1、高≥12、面积≥20、底边≥55% 高度、按 x 排序；
+  4. 合并前景外接矩形 → 紧裁 → 反色 → 等比例缩放到高 48（最近邻）→ 左右留白 24；
+  5. OCR 仅识别：`engine(normalized_bgr, use_det=False, use_cls=False, use_rec=True)`（RapidOCR 已确认支持该签名）；
+  6. 解析整数；结构修正：OCR 把 `7` 读成 `1` 且该字符宽高比 ≥0.65 时改回 7（按 C# 逻辑移植，结合连通域宽度）；失败返回 `-2` 并带 `reason`。
+- 兼容原有替代路径：若移植版在旧样本上不如现有 4x 放大反转+全图 OCR（`ocr_counts.py`），保留 `count_mode="legacy"` 配置开关；验收以回放对比结果决定默认值。
+- 第 5 行底部渐变遮罩：技能端在截图前先把鼠标移到物品网格区域（`/ui/observe` 后可移动光标到网格中心）让遮罩消失；或分两次取帧（滚动后/悬停后）。服务端 `scan_frame` 不负责移动光标，只在结果里标记 `count_ok:false` 的格子。
+
+#### 单帧扫描 API 契约
+
+`POST /bag/scan_frame`
+```json
+{
+  "image": "<base64>",
+  "page": "material",
+  "mode": "auto",            // auto: item onnx → wiki fallback；item；grid；wiki_only
+  "include_debug": false
+}
+```
+响应：
+```json
+{
+  "frame_size": [1920, 1080],
+  "page": "material",
+  "grid": {"columns": 8, "rows_visible": 5, "roi": [106,110,1277,955], "geometry": "calibrated"},
+  "cells": [
+    {
+      "row": 0, "col": 0, "bbox": [117,120,241,244],
+      "name": "奇异的「牙齿」", "score": 0.93, "recognizer": "item_onnx",
+      "candidates": [{"name": "奇异的「牙齿」", "score": 0.93}, {"name": "…", "score": 0.61}],
+      "quality_level": -1, "is_relic": false,
+      "count": 4, "count_raw": "4", "count_ok": true,
+      "flags": []
+    }
+  ],
+  "summary": {"cells": 40, "named_cells": 40, "count_ok_cells": 40, "low_confidence": 0},
+  "ms": {"geometry": 8.0, "icons": 210.0, "counts": 640.0, "total": 870.0}
+}
+```
+- `cells` 按行优先；空位（最后一页尾部）不返回或 `empty:true`。
+- 识别器回退：`mode=auto` 时 ONNX 命中（score≥0.75）直接用；未命中/低置信则调用阶段一之外的 wiki 图标索引匹配（可复用我们的 `wiki_icons/index.json` 做图标 sha/模板匹配，作为可选后端 `wiki`）；仍失败则 `name=null` + `candidates` 供 detail OCR。
+- `/bag/meta`：`{"names":["铁块","北陆弓原胚"]}` → 返回各自 `{name, page, page_label, sort_order, aliases}`；未收录返回 `found:false`。
+- `/bag/recognize_icon`（调试/单测）：`{"image"}` → `IconPrediction`。
+- `/health` 增加 `models`: 文件存在性、md5、加载状态、原型数量、provider。
+
+### 3.3 `bag_meta.py`
+
+- 从 `item.csv` 的 `item_name/page/sort_order/aliases` 建索引（直接对应 BetterGI `ItemMetadataCache`）：
+  - `TryGetPage(name_or_alias) -> page`
+  - `TryGetSortOrder(name) -> int|None`（页内排序，靠前优先）
+  - `GetAliases(name) -> list[str]`
+- 注意 `page` 字段的枚举字符串与 `GridScreenName` 的对应（导入时打印未知 page 值并跳过，不崩溃）。
+- 别名用于 `bag.find`：用户说“铁块”“白铁块”等别名都能落到同一物品条目。
+
+## 4. 客户端详细设计
+
+### 4.1 `ui_remote.py`
+
+```python
+def bag_scan_frame(self, frame, *, page="material", mode="auto", timeout=None) -> dict
+def bag_meta(self, names, timeout=None) -> dict
+```
+- 复用 JPEG 编码；响应校验 `cells` 为 list。
+
+### 4.2 `bag_skills.py`（注册到 `UiSkillRuntime`）
+
+技能一：`bag.scan`
+- 参数：`{"page": "材料"|"material", "mode":"auto", "max_pages": 6}`
+- 流程：
+  ```
+  1. page 归一化（中文名/枚举映射）；调 /bag/meta 不需要，只需页面。
+  2. ensure_bag_page(page):
+       obs=ui.observe；若 cat in ("big_map","menu","talk")→先 ui.return_main（或 ESC）
+       若 cat=="main"→press("b")（背包键）→wait 0.8s→observe
+       若 cat!="bag"→失败 ui_state_unknown
+       若 bag_page != page：点击对应 bag_<page>_checked/unchecked 模板中心→wait 0.5→观察确认 bag_page==page
+  3. 把光标移到网格中心（避免底部渐变遮挡数量条）→ wait 0.2
+  4. 逐屏扫描：
+       seen_rows / merged = {}
+       for screen in range(max_pages):
+           frame=capture；r=remote.bag_scan_frame(frame, page=page)
+           merge cells：按 (row,col) 位置 + 名称/图标指纹去重；首屏外每屏去掉与上屏重复的行
+           if screen == 0: 记住 last_frame
+           滚轮向下 1–2 格（按页面 S1Round/S2Round/S3Scale 或先固定 1 格 + 观察移动量）
+           等 0.5s；frame2=capture；if frame_change(last_frame, frame2) < 阈值 → break（到底）
+           if 连续两次没有新物品 → break
+  5. 汇总：按 name 聚合数量（同名多格相加）；summary 文本给模型（“材料页共 40 格、36 种，共 2389 个；数量>100：铁块 1047、白铁块 537、水晶块 101；低置信 1 个：……”）；data 返回完整 cells（可按上限截断，如最多 60 项）。
+  ```
+- 去重说明：滚动后同一物品可能出现在上下屏重叠行；用 `(name, count, +/- 位置偏移)` 或让每屏只取新进入的行（按滚动像素偏移对齐）避免重复计数。若滚动量不稳定，改用“先滚到顶（连续上滚直到帧不变）→ 逐格滚，每次记录按行号”策略；实现时以远程实测校准。
+
+技能二：`bag.count`
+- 参数：`{"target":"铁块","page": null}`
+- 流程：`meta = /bag/meta(["铁块"])` → 若命中 page 则只扫该页；否则扫当前页（或全部页，有上限）。用 `meta.sort_order` 做上限估计：若目标 sort_order 存在，可在累计物品行数超过 sort_order + 容差后提前停止（BetterGI `CountInventoryItem` 思路）。找到目标后累加所有同名格子的 `count`；detail OCR 校验（可选）确认名称一致后返回 `summary="材料页：铁块 × 1047（1 组，位于第 2 页第 7 格）"`。
+- 低置信处理：若目标名的格子 score<0.75 或出现别名冲突 → 点击该格 → wait → OCR 右侧详情标题 → 与目标比对 → 关闭面板，确认后再计入。
+
+技能三：`bag.find`
+- 参数：`{"target":"北陆弓原胚"}` → 返回页/屏/格坐标与 bbox；可选 `click=True` 打开详情（不消耗、不操作）。
+
+通用辅助（放 `ui_skills.py` 或 `bag_skills.py`）：
+- `open_bag(page=None)`、`switch_bag_page(page)`（模板点击 + 校验）、`move_cursor_to_grid()`、`scroll_grid(direction, notches)`、`resolve_cell_detail(point)`（点格子 → OCR 面板标题/关闭 → 返回确认名）。
+- 复用阶段一的 `SkillResult` 与远程/干跑模式；`bag.find`/`bag.count` 在 `dry_run` 不点击格子。
+
+### 4.3 LLM 工具接入（沿用阶段一框架）
+
+- 意图路由增加：“背包里(有)?(多少|几个)X”“统计背包/扫描背包”“找一下X在背包哪” → `bag.count` / `bag.scan` / `bag.find`；`<ui_call name="bag.scan">{"page":"材料"}</ui_call>` 也接受。
+- 工具结果必须是**客户端预计算 summary**（模型不遍历长列表；此前实验证明它会漏项）。`data.cells` 最多附前 60 条，summary 中用“共 N 格/共 M 个/低置信 K 个”概述，模型只做复述。
+- 与阶段一相同的门控：工具轮暂停推理与 6-action、动作块置空、不走 `refresh_action`、结果与提示合并为单条 text part 随新截图回灌，并声明“以此为准，忽略此前对背包的猜测”。
+
+## 5. 测试计划与验收
+
+### 5.1 离线回放（本地固定样本）
+
+| 项目 | 方法 | 验收标准 |
+| --- | --- | --- |
+| 整帧识别 | `bag_frame.png`（材料页 40 格）→ `/bag/scan_frame` 与 `bag_identified.json` 对照 | 名称 top-1 正确 ≥ 38/40（目标 40/40；与 wiki 模板匹配 40/40 对比，记录差异项）；低置信项被正确标出 |
+| 数量识别 | 与之前 `counts_ocr.json`/人工标准答案对照（前 4 行；第 5 行用 `scroll_down2.png` 或悬停帧） | 可读数量 ≥ 38/40；已知第 5 行遮罩帧返回 `count_ok:false` 而非错误数字 |
+| 单图标 | 从 `bag_frame` 裁 40 个 icon 逐个 `recognize_icon` | top-1 准确率 ≥ 38/40，原胚/同形类有候选列表 |
+| Spark 性能 | 单帧 40 格在 8 核 CPU（不占 GPU）| 目标 < 1.5s；`/health` 预热后首请求不冷启动 |
+| 元数据 | `bag_meta` 查“铁块/白铁块/水晶块/北陆弓原胚/奇异的「牙齿」” | page/sort/aliases 正确；未知名字 `found:false` |
+| 无模型降级 | `LUMINE_UI_MODELS_DIR` 指向空目录 | 服务启动成功，`/health.models.loaded=false`；`/bag/scan_frame` 返回 503 或 `recognition: unavailable`；旧 `/ui/locate` 不受影响 |
+
+### 5.2 客户端技能单测（假 GameEnv + 桩 sidecar）
+
+- `bag.scan`：从 main 开始 → 按 B → 切到材料页（模板命中）→ 扫描 2 屏（第 2 屏与第 1 屏重叠 2 行，验证去重）→ 汇总数量正确；从 big_map 开始会先返回主界面；页签点击失败会重试并报错。
+- `bag.count`：meta 指定材料页直接打开；目标在第 2 屏命中；低置信时触发 detail OCR 查询；同名多格求和。
+- `bag.find`：目标不存在 → `ok:false, error="item_not_found"` 带扫描范围提示。
+- 干跑模式无真实点击；焦点丢失/远端超时安全退出。
+
+### 5.3 远程验证（需用户同意改动背包界面）
+
+1. `skill_probe.py --bag-scan-dry`：klvf-16 背包材料页截图 → 服务端识别，与已知 40 格比对；
+2. `skill_probe.py --bag-tab`：仅切页（材料↔武器）再切回，验证模板点击与页签校验；
+3. 完整 `bag.scan` / `bag.count 铁块`：允许滚动与悬停；验收汇总与之前人工结果一致（40 格、总量 2389、铁块 1047 等）。
+4. 结束恢复原页面/位置（可选：滚回顶部）。
+
+## 6. 实施里程碑
+
+| 里程碑 | 内容 | 验收 |
+| --- | --- | --- |
+| M0 | 模型导入脚本 + 依赖声明 + `/health` 状态 | 导入校验通过；无模型时优雅降级 |
+| M1 | `item_recognizer.py`（ItemV2 主 + GridIcon 备选）+ 单图标回放 | 40 格图标 top-1 ≥38/40；原胚类有候选 |
+| M2 | `grid_scan.py`（几何 + 数量 OCR）+ `/bag/scan_frame` | 整帧 40 格名称 ≥38/40、数量 ≥38/40；耗时达标 |
+| M3 | `bag_meta.py` + `/bag/meta` + client `bag.scan` 技能单测 | 技能模拟测试通过；summary 格式稳定 |
+| M4 | `bag.count`/`bag.find` + detail OCR 校验 + 回灌 | 假环境 E2E 通过；回放/远程 dry-run 通过 |
+| M5（可选） | 远程真实滚动 E2E；AvatarGridIcon 头像识别；PP-OCRv6 对比实验 | 远程 `bag.scan` 与既有结果一致；按需决定是否切换 OCR |
+
+## 7. 风险与回滚
+
+- **模型不可得/许可**：模型与 `item.csv` 来自 BetterGI release，不在 git 中，且不自动受 GPLv3 覆盖；仅内部测试使用，公开分发前确认条款或改用自训模型/自建 wiki 索引；导出/移除模型后系统必须可降级运行。
+- **版本漂移**：`item.onnx` 与 `item.csv` 版本不匹配会全线误判 → 导入时绑定 md5、回放测试门禁；游戏大版本新增物品时更新 CSV/模型并回归。
+- **域偏移**：背包背景色/皮肤/分辨率变化会影响图标与数字识别 → 保留 wiki 匹配回退与 detail OCR 权威校验；`score` 阈值（0.75/距离 10）做成 manifest 可调。
+- **GPU 显存竞争**：8000 推理服务已占大量显存 → 图标识别默认 CPU；如需 GPU 必须显式开关并测过共存。
+- **滚动重复/漏格**：翻页滚动量不稳导致重算/漏算 → 首屏对齐 + 行去重 + 帧差终止；实测校准后写死参数；`bag.count` 用 sort_order 提前停止降低依赖。
+- **底部遮罩**：第 5 行数量不可读 → 技能先悬停物品区再截图；服务端不猜测，标 `count_ok:false`；汇总里注明未读到的数量而不是编造。
+- **回滚**：`LUMINE_UI_TOOLS=0` 或 `LUMINE_UI_RECOGNIZER=wiki`（不启用 ONNX）即可回退到阶段一 + wiki 图标匹配。

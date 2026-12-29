@@ -32,6 +32,12 @@ def _configure_windows_triton() -> None:
             ))):
         os.environ["CUDA_PATH"] = str(cuda)
         os.environ["CUDA_HOME"] = str(cuda)
+    # Triton 3.x looks up ptxas through TRITON_PTXAS.EXE_PATH (binary+EXE),
+    # which cannot be exported by some Windows launchers; point the knob at
+    # the bundled binary inside the interpreter so JIT warmup always finds it.
+    ptxas = cuda / "bin" / "ptxas.exe"
+    if ptxas.is_file():
+        os.environ["TRITON_PTXAS.EXE_PATH"] = str(ptxas)
 
 
 if sys.platform == "win32":

@@ -50,3 +50,9 @@ Thumbs.db
 /target/
 desktop/target/
 desktop/gen/schemas/
+
+# 本地分析与抓帧产物（大型截图/日志/缓存，不入库）
+.workbuddy/step0/
+.workbuddy/ui_click/
+.workbuddy/wiki_icons/
+*.miora

@@ -48,7 +48,9 @@ class RetryBackoff:
         return max(0.0, self.deadline - time.perf_counter())
 
 
-def _execute_batch(game, action, timing, window, release_keys, hold_keys, successor=None):
+def _execute_batch(game, action, timing, window, release_keys, hold_keys, successor=None,
+                   ui_click=None):
+    from lumine2_client.env.game_env import GameFocusLost
     def successor_ready():
         timing["action_slices_finished_monotonic"] = time.perf_counter()
         if successor is None:
@@ -94,6 +96,27 @@ def _execute_batch(game, action, timing, window, release_keys, hold_keys, succes
         return False
     timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter(),
                   action_frame_age_ms=(time.monotonic() - window.captured_at) * 1000)
+    if ui_click:
+        click_started = time.perf_counter()
+        # The executor payload carries the OCR reference frame; the step-log
+        # record (``ui_click["record"]``) must still receive the click outcome.
+        target_info = ui_click["record"] if "record" in ui_click else ui_click
+        try:
+            info = game.ui_click(ui_click["point"], frame_size=tuple(ui_click["frame_size"]),
+                                 bbox=ui_click.get("bbox"), reference=ui_click.get("reference"))
+            ui_click["click"] = target_info["click"] = info
+            if isinstance(info, dict) and info.get("skipped"):
+                print(f"[ui_click] skipped ({info.get('reason')}): target region changed "
+                      f"since the OCR frame", flush=True)
+        except GameFocusLost:
+            raise
+        except Exception as exc:
+            # A failed UI click must not drop the rest of the batch; the
+            # model's relative action was suppressed, so just log the error.
+            ui_click["click_error"] = target_info["click_error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            elapsed = round((time.perf_counter() - click_started) * 1000, 1)
+            ui_click["click_ms"] = target_info["click_ms"] = elapsed
     try:
         game.step(action, keep_inputs=successor_ready, focus_generation=window.focus_generation)
     finally:
@@ -106,11 +129,108 @@ def _execute_batch(game, action, timing, window, release_keys, hold_keys, succes
     return True
 
 
+def _resolve_look_with_model(model_client, frame, candidates, target):
+    """Tool round trip: send numbered candidate icons to the model for a choice."""
+    from lumine2_client.env.ui_icons import (
+        UI_LOOK_CHOICE_PROMPT, UI_LOOK_SYSTEM_PROMPT, annotate_candidates, parse_icon_choice,
+    )
+
+    image = annotate_candidates(frame, candidates)
+    prompt = UI_LOOK_CHOICE_PROMPT.format(count=len(candidates), target=target or "图标")
+    messages = [
+        {"role": "system", "content": UI_LOOK_SYSTEM_PROMPT},
+        {"role": "user", "content": [{"type": "image_url", "image_url": image},
+                                     {"type": "text", "text": prompt}]},
+    ]
+    reply = model_client.complete(messages, plain_chat=True)
+    index = parse_icon_choice(reply or "", len(candidates))
+    return {"index": index, "reply": (reply or "")[:200]}
+
+
+def _resolve_ui_thought(thought_text, frame, items, model_client, look_model):
+    """Resolve <ui_click> (OCR text) and <ui_look> (icons) directives in one thought."""
+    from lumine2_client.env.ui_targeting import parse_ui_directives, resolve_text_click
+
+    frame_size = (frame.shape[1], frame.shape[0])
+    directives = parse_ui_directives(thought_text)
+    need_click = any(d.kind == "click" for d in directives)
+    need_look = any(d.kind == "look" for d in directives)
+    plan, info = None, {}
+    if need_click:
+        plan, info = resolve_text_click(thought_text, items, frame_size)
+    if plan is None and need_look:
+        from lumine2_client.env.ui_icons import IconCandidate, plan_from_candidate, resolve_icon_click
+
+        look_plan, look_info = resolve_icon_click(thought_text, frame, items)
+        if look_plan is None and look_info.get("candidates") and look_model:
+            target = next((d.target for d in directives if d.kind == "look"), "")
+            try:
+                choice = _resolve_look_with_model(model_client, frame, look_info["candidates"], target)
+            except Exception as exc:
+                look_info["look_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                look_info["look_choice"] = choice
+                index = choice.get("index")
+                if index:
+                    chosen = look_info["candidates"][index - 1]
+                    candidate = IconCandidate(int(chosen["index"]), chosen["kind"], chosen["label"],
+                                              tuple(chosen["bbox"]), float(chosen["score"]))
+                    look_plan = plan_from_candidate(target, candidate, frame_size,
+                                                    source=f"model_choice:{index}")
+        if need_click and info:
+            merged = dict(info)
+            merged["look"] = look_info
+            info = merged
+        else:
+            info = look_info
+        plan = plan if plan is not None else look_plan
+    return plan, info
+
+
+def _resolve_remote_ui(ui_remote, directives, frame):
+    """Server-side perception tool call: frame + directives -> (plan, info)."""
+    from lumine2_client.env.ui_remote import plan_from_locate_response
+
+    response = ui_remote.locate(frame, [directive.as_dict() for directive in directives])
+    return plan_from_locate_response(response, directives)
+
+
 def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None):
     """Run inference and actions on the game capture prepared by the CLI."""
     from lumine2_client.env.game_env import GameFocusLost
     from lumine2_client.model.action_protocol import parse_output
     from lumine2_client.model.inference import infer_action, error_details, process_frame, cancelled_record
+
+    ui_enabled = False
+    ui_look_model = False
+    ui_remote = None
+    try:
+        from lumine2_client.env.ui_targeting import (
+            RapidOcrEngine, UI_CLICK_PROMPT_SECTION, parse_ui_directives,
+            resolve_text_click, suppress_pointer_action, ui_click_enabled, ui_look_model_enabled,
+        )
+        from lumine2_client.env.ui_remote import RemoteUiClient, remote_ui_service_url
+        ui_enabled = ui_click_enabled()
+        ui_look_model = ui_look_model_enabled()
+    except Exception as exc:  # optional OCR dependency missing/broken
+        print(f"[ui_click] disabled: {type(exc).__name__}: {exc}", flush=True)
+    service_url = remote_ui_service_url() if ui_enabled else None
+    if service_url:
+        try:
+            ui_remote = RemoteUiClient(service_url)
+        except Exception as exc:
+            print(f"[ui_click] remote perception unavailable: {type(exc).__name__}: {exc}", flush=True)
+    ui_engine = RapidOcrEngine() if (ui_enabled and ui_remote is None) else None
+    ui_frames = {}
+    if ui_enabled:
+        if ui_engine is not None:
+            import threading
+            # Load OCR models in the background so the first click directive
+            # does not pay a multi-second cold-start cost (cli.py prewarms too).
+            threading.Thread(target=ui_engine.warmup, name="ui-ocr-warmup", daemon=True).start()
+        mode = f"server {service_url}" if ui_remote is not None else "local OCR"
+        print(f"[ui_click] perception mode: {mode}", flush=True)
+        system_prompt = system_prompt + UI_CLICK_PROMPT_SECTION
 
     instruction = args.instruction
 
@@ -158,6 +278,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             fresh_from = requests
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction,
                                       previous_action_interrupted=action_interrupted)
+        if ui_enabled:
+            ui_frames[requests] = obs
         options = {"previous_action_interrupted": action_interrupted}
         if refresh_pending:
             options["refresh_action"] = True
@@ -244,6 +366,82 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
             if pending is not None and pending.done():
                 _, action, record = collect_response(pending)
                 pending = None
+                ui_plan = None
+                ui_frame = ui_frames.pop(record["observation_index"], None) if ui_enabled else None
+                if (ui_enabled and ui_frame is not None and "error" not in record and action
+                        and not record.get("action_refresh_required")):
+                    thought_text = record.get("thought") or ""
+                    directives = parse_ui_directives(thought_text)
+                    if any(d.kind in ("click", "look") for d in directives):
+                        ui_started = time.perf_counter()
+                        if ui_remote is not None:
+                            # Tool call executed by the server-side perception
+                            # service: frame + thought directives -> plan.
+                            try:
+                                plan, info = _resolve_remote_ui(ui_remote, directives, ui_frame)
+                            except Exception as exc:
+                                plan, info = None, {
+                                    "mode": "server",
+                                    "reason": f"remote_error: {type(exc).__name__}: {exc}",
+                                    "directives": [d.as_dict() for d in directives],
+                                }
+                            ui_seconds = time.perf_counter() - ui_started
+                            info.setdefault("mode", "server")
+                            info["ui_ms"] = round(ui_seconds * 1000, 1)
+                        else:
+                            try:
+                                items = ui_engine.recognize(ui_frame)
+                                ocr_error = None
+                            except Exception as exc:
+                                items = []
+                                ocr_error = f"{type(exc).__name__}: {exc}"
+                            ocr_seconds = time.perf_counter() - ui_started
+                            try:
+                                plan, info = _resolve_ui_thought(
+                                    thought_text, ui_frame, items, model_client, ui_look_model)
+                            except Exception as exc:
+                                plan, info = None, {
+                                    "reason": f"resolver_error: {type(exc).__name__}: {exc}",
+                                    "directives": [d.as_dict() for d in directives],
+                                }
+                            ui_seconds = time.perf_counter() - ui_started
+                            info["ocr_ms"] = round(ocr_seconds * 1000, 1)
+                            info["ocr_items"] = len(items)
+                            info["ui_ms"] = round(ui_seconds * 1000, 1)
+                            if ocr_error:
+                                info["ocr_error"] = ocr_error
+                        record["ui_click"] = info
+                        has_look = any(d.kind == "look" for d in directives)
+                        if plan is not None:
+                            # Executor payload keeps the OCR frame for a pre-click
+                            # freshness check; the logged plan stays JSON-friendly.
+                            ui_plan = {"point": plan["point"], "frame_size": plan["frame_size"],
+                                       "bbox": plan["bbox"], "reference": ui_frame,
+                                       "record": info}
+                            info["plan"] = plan
+                            action = suppress_pointer_action(action)
+                            # The click is grounded on the OCR'd frame and issued
+                            # immediately; do not let local OCR/model compute time
+                            # eat into the observation freshness budget.
+                            if pending_window is not None:
+                                pending_window = ObservationWindow(
+                                    pending_window.captured_at,
+                                    pending_window.expires_at + ui_seconds,
+                                    pending_window.focus_generation)
+                            if plan.get("kind") == "icon":
+                                print(f"[ui_look] target={plan['target']!r} -> {plan['source']} "
+                                      f"{plan['text']!r} at {plan['point']} "
+                                      f"(score {plan['score']}, {info['ui_ms']:.0f}ms)", flush=True)
+                            else:
+                                print(f"[ui_click] target={plan['target']!r} -> OCR {plan['text']!r} "
+                                      f"at {plan['point']} (score {plan['score']}, {info['ui_ms']:.0f}ms)",
+                                      flush=True)
+                        else:
+                            info.pop("plan", None)
+                            reason = info.get("reason") or (info.get("look") or {}).get("reason")
+                            tag = "ui_look" if has_look else "ui_click"
+                            print(f"[{tag}] fallback ({reason}): "
+                                  f"thought={thought_text[:80]!r}", flush=True)
                 # A failed request must not insert a timed six-frame empty action.
                 if "error" not in record and action:
                     invalid_actions = 0
@@ -256,7 +454,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                             game._execute_no_op_action()
                     else:
                         record["action_status"] = "queued"
-                        queued = (action, record, pending_window)
+                        queued = (action, record, pending_window, ui_plan)
                 else:
                     action_interrupted |= record["previous_action_interrupted"]
                     refresh_pending |= bool(record.get("refresh_action"))
@@ -284,7 +482,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
 
             if pending is None and executing is None:
                 if queued is not None:
-                    _, record, window = queued
+                    _, record, window, _ = queued
                     reason = discard_reason(record, window)
                     if reason:
                         discard_action(record, reason)
@@ -326,7 +524,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                         pending, pending_window = submit_observation()
 
             if executing is None and queued is not None:
-                action, record, window = queued
+                action, record, window, ui_plan = queued
                 queued = None
                 game._check_stop()
                 active_record = record
@@ -334,7 +532,8 @@ def run_loop(game, model_client, args, fout, *, system_prompt, overlay_log=None)
                 executing = action_executor.submit(
                     _execute_batch, game, action, active_timing, window,
                     args.handoff_release_keys, args.handoff_hold_keys,
-                    (pending, pending_window) if pending is not None else None)
+                    (pending, pending_window) if pending is not None else None,
+                    ui_click=ui_plan)
                 active_record["action_status"] = "executing"
 
             flush_records()

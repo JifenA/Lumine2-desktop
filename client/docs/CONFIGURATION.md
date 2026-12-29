@@ -60,6 +60,21 @@ The client reads connection settings from environment variables. It also loads `
       <td valign="top" style="overflow-wrap: anywhere;">Server value (200)</td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>UI_<wbr>CLICK</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Enables precise UI text clicking: the client OCRs the frame (RapidOCR must be installed in the client environment) and clicks the label named in the model's thought (<code>&lt;<wbr>ui_click&gt;label&lt;/<wbr>ui_click&gt;</code> or a quoted label) with an absolute cursor move; set to <code>0/<wbr>false/<wbr>off/<wbr>no</code> to disable</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>1</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>UI_<wbr>URL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Server-side UI perception service URL (e.g. <code>http://192.168.0.30:8010</code>, started on the server with <code>python -m sash.ui_service</code>). When set, the client sends frames and <code>&lt;<wbr>ui_click&gt;</code>/<code>&lt;<wbr>ui_look&gt;</code> thought directives to the server for OCR and icon grounding and no longer loads OCR on the game PC; leave empty to use local OCR</td>
+      <td valign="top" style="overflow-wrap: anywhere;">empty (local OCR)</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>UI_<wbr>LOOK_<wbr>MODEL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Experimental: when a <code>&lt;<wbr>ui_look&gt;</code> icon target cannot be resolved by template or ordinal, sends the numbered candidate icon image back to the model for a choice (the current checkpoint does not follow this reliably; off by default, set <code>1/<wbr>true/<wbr>on/<wbr>yes</code> to enable)</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>MODEL_<wbr>TIMEOUT</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Request timeout in seconds</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>60</code></td>

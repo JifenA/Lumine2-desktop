@@ -1,0 +1,9 @@
+{
+  "templates": {
+    "close_x": {
+      "file": "close_x.png",
+      "aliases": ["关闭", "关闭按钮", "关闭图标", "叉", "叉号", "x", "×", "✕", "退出", "关掉", "close"],
+      "description": "右上角关闭界面的 X 图标"
+    }
+  }
+}

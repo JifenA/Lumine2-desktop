@@ -60,6 +60,21 @@
       <td valign="top" style="overflow-wrap: anywhere;">服务端配置值（200）</td>
     </tr>
     <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>UI_<wbr>CLICK</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">启用界面文字精准点击：客户端对画面做 OCR（需要在客户端环境安装 RapidOCR），把模型思考里点名的文字（<code>&lt;<wbr>ui_click&gt;文字&lt;/<wbr>ui_click&gt;</code> 或引号中的文字）用绝对坐标定位并点击；设为 <code>0/<wbr>false/<wbr>off/<wbr>no</code> 可关闭</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>1</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>UI_<wbr>URL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">服务器端 UI 感知服务地址（如 <code>http://192.168.0.30:8010</code>，由服务端 <code>python -m sash.ui_service</code> 启动）。配置后客户端把截图和思考中的 <code>&lt;<wbr>ui_click&gt;</code>/<code>&lt;<wbr>ui_look&gt;</code> 指令发给服务器完成 OCR 与图标定位，游戏机不再加载 OCR；留空则用客户端本地 OCR</td>
+      <td valign="top" style="overflow-wrap: anywhere;">空（本地 OCR）</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>LUMINE_<wbr>UI_<wbr>LOOK_<wbr>MODEL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">实验项：当 <code>&lt;<wbr>ui_look&gt;</code> 图标目标无法用模板或序号直接定位时，把标注编号的候选图标图回传给模型选择（当前模型无法稳定遵循，默认关闭；设为 <code>1/<wbr>true/<wbr>on/<wbr>yes</code> 开启）</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>0</code></td>
+    </tr>
+    <tr>
       <td valign="top" style="overflow-wrap: anywhere;"><code>MODEL_<wbr>TIMEOUT</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">请求超时（秒）</td>
       <td valign="top" style="overflow-wrap: anywhere;"><code>60</code></td>

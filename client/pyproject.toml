@@ -37,3 +37,4 @@ packages = ["lumine2_client", "lumine2_client.model", "lumine2_client.env", "lum
 
 [tool.setuptools.package-data]
 "lumine2_client.prompts" = ["games/*.txt", "modes/*.txt"]
+"lumine2_client.env" = ["icon_templates/*.png", "icon_templates/*.json"]

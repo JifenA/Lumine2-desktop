@@ -124,6 +124,33 @@ def apply_step_timing(prompt, step_ms):
 STEP_MS_ENV = "LUMINE_STEP_MS"
 
 
+def prewarm_ui_ocr():
+    """Start loading the UI-click OCR models during the start countdown.
+
+    Best effort: a missing optional OCR dependency only disables the UI-click
+    path, it must never stop the evaluation client from starting.
+    """
+    try:
+        from lumine2_client.env import ui_targeting as ui
+    except Exception as exc:  # pragma: no cover - depends on environment
+        print(f"[ui_click] OCR unavailable: {type(exc).__name__}: {exc}", flush=True)
+        return None
+    if not ui.ui_click_enabled():
+        return None
+    try:
+        from lumine2_client.env.ui_remote import remote_ui_service_url
+    except Exception:
+        remote_ui_service_url = None
+    if remote_ui_service_url is not None and remote_ui_service_url():
+        # Server-side perception service: nothing to load on the game PC.
+        return None
+    import threading
+
+    thread = threading.Thread(target=ui.warmup_ocr_engine, name="ui-ocr-warmup", daemon=True)
+    thread.start()
+    return thread
+
+
 def resolve_step_ms(server_config, environ=None):
     """Return the step duration: LUMINE_STEP_MS overrides /health step_ms."""
     env = os.environ if environ is None else environ
@@ -176,6 +203,9 @@ def run_evaluation(run_loop, argv=None):
     print("Press Ctrl+F12 to stop at any time (Ctrl+C also works).", flush=True)
     try:
         with StopController() as stop, make_model_client() as client:
+            # Start loading the UI-click OCR models before the server check and
+            # countdown so the first click directive is not delayed.
+            prewarm_ui_ocr()
             server_config = stop.call(client.check_server_config, log_path=save_path)
             step_ms = resolve_step_ms(server_config)
             try:

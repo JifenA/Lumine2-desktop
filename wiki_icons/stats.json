@@ -1,0 +1,304 @@
+{
+  "generated_at": "2026-12-24T14:02:18+08:00",
+  "source": "https://baike.mihoyo.com/ys/obc/?bbs_presentation_style=no_header",
+  "collector": "python selenium chrome (headless) + page-context fetch",
+  "channels": 30,
+  "entries": 14329,
+  "entries_with_icon": 14329,
+  "entries_missing_file": 0,
+  "icon_files": 10105,
+  "icon_bytes": 722871282,
+  "icon_mb": 689.38,
+  "size_top": [
+    [
+      "256x256",
+      3333
+    ],
+    [
+      "150x150",
+      1207
+    ],
+    [
+      "196x196",
+      849
+    ],
+    [
+      "64x64",
+      754
+    ],
+    [
+      "123x128",
+      591
+    ],
+    [
+      "232x220",
+      451
+    ],
+    [
+      "223x213",
+      315
+    ],
+    [
+      "125x130",
+      310
+    ],
+    [
+      "56x56",
+      235
+    ],
+    [
+      "220x220",
+      179
+    ],
+    [
+      "197x197",
+      179
+    ],
+    [
+      "223x214",
+      160
+    ]
+  ],
+  "per_channel": [
+    {
+      "channel_id": 25,
+      "channel": "角色",
+      "entries": 140,
+      "unique_icons": 140,
+      "with_icon": 140,
+      "bytes": 10445616
+    },
+    {
+      "channel_id": 261,
+      "channel": "角色逸闻",
+      "entries": 69,
+      "unique_icons": 69,
+      "with_icon": 69,
+      "bytes": 7621421
+    },
+    {
+      "channel_id": 5,
+      "channel": "武器",
+      "entries": 255,
+      "unique_icons": 255,
+      "with_icon": 255,
+      "bytes": 30631629
+    },
+    {
+      "channel_id": 218,
+      "channel": "圣遗物",
+      "entries": 65,
+      "unique_icons": 65,
+      "with_icon": 65,
+      "bytes": 2854539
+    },
+    {
+      "channel_id": 278,
+      "channel": "「灰眸」",
+      "entries": 26,
+      "unique_icons": 19,
+      "with_icon": 26,
+      "bytes": 1102540
+    },
+    {
+      "channel_id": 255,
+      "channel": "组织",
+      "entries": 39,
+      "unique_icons": 39,
+      "with_icon": 39,
+      "bytes": 1351582
+    },
+    {
+      "channel_id": 6,
+      "channel": "敌人",
+      "entries": 427,
+      "unique_icons": 406,
+      "with_icon": 427,
+      "bytes": 16816207
+    },
+    {
+      "channel_id": 251,
+      "channel": "地图文本",
+      "entries": 724,
+      "unique_icons": 724,
+      "with_icon": 724,
+      "bytes": 51991534
+    },
+    {
+      "channel_id": 252,
+      "channel": "成就",
+      "entries": 1691,
+      "unique_icons": 76,
+      "with_icon": 1691,
+      "bytes": 52309391
+    },
+    {
+      "channel_id": 21,
+      "channel": "食物",
+      "entries": 330,
+      "unique_icons": 330,
+      "with_icon": 330,
+      "bytes": 22991941
+    },
+    {
+      "channel_id": 244,
+      "channel": "头像",
+      "entries": 36,
+      "unique_icons": 36,
+      "with_icon": 36,
+      "bytes": 2208586
+    },
+    {
+      "channel_id": 13,
+      "channel": "背包",
+      "entries": 2098,
+      "unique_icons": 1860,
+      "with_icon": 2098,
+      "bytes": 109258219
+    },
+    {
+      "channel_id": 105,
+      "channel": "活动",
+      "entries": 283,
+      "unique_icons": 199,
+      "with_icon": 283,
+      "bytes": 17362953
+    },
+    {
+      "channel_id": 43,
+      "channel": "任务",
+      "entries": 1136,
+      "unique_icons": 133,
+      "with_icon": 1136,
+      "bytes": 16308773
+    },
+    {
+      "channel_id": 49,
+      "channel": "动物",
+      "entries": 229,
+      "unique_icons": 228,
+      "with_icon": 229,
+      "bytes": 12612593
+    },
+    {
+      "channel_id": 68,
+      "channel": "书籍",
+      "entries": 96,
+      "unique_icons": 93,
+      "with_icon": 96,
+      "bytes": 6515415
+    },
+    {
+      "channel_id": 55,
+      "channel": "冒险家协会",
+      "entries": 293,
+      "unique_icons": 12,
+      "with_icon": 293,
+      "bytes": 1671538
+    },
+    {
+      "channel_id": 20,
+      "channel": "NPC&商店",
+      "entries": 2463,
+      "unique_icons": 2463,
+      "with_icon": 2463,
+      "bytes": 201012035
+    },
+    {
+      "channel_id": 276,
+      "channel": "地区供奉&聚所",
+      "entries": 23,
+      "unique_icons": 22,
+      "with_icon": 23,
+      "bytes": 578533
+    },
+    {
+      "channel_id": 54,
+      "channel": "秘境",
+      "entries": 78,
+      "unique_icons": 77,
+      "with_icon": 78,
+      "bytes": 11260310
+    },
+    {
+      "channel_id": 130,
+      "channel": "洞天",
+      "entries": 2445,
+      "unique_icons": 2441,
+      "with_icon": 2445,
+      "bytes": 168897402
+    },
+    {
+      "channel_id": 65,
+      "channel": "深境螺旋",
+      "entries": 14,
+      "unique_icons": 1,
+      "with_icon": 14,
+      "bytes": 62664
+    },
+    {
+      "channel_id": 249,
+      "channel": "幻想真境剧诗",
+      "entries": 27,
+      "unique_icons": 23,
+      "with_icon": 27,
+      "bytes": 2151827
+    },
+    {
+      "channel_id": 275,
+      "channel": "幽境危战",
+      "entries": 14,
+      "unique_icons": 2,
+      "with_icon": 14,
+      "bytes": 159676
+    },
+    {
+      "channel_id": 109,
+      "channel": "名片",
+      "entries": 295,
+      "unique_icons": 295,
+      "with_icon": 295,
+      "bytes": 28607993
+    },
+    {
+      "channel_id": 211,
+      "channel": "装扮",
+      "entries": 56,
+      "unique_icons": 54,
+      "with_icon": 56,
+      "bytes": 4687528
+    },
+    {
+      "channel_id": 227,
+      "channel": "教程",
+      "entries": 761,
+      "unique_icons": 9,
+      "with_icon": 761,
+      "bytes": 4439369
+    },
+    {
+      "channel_id": 260,
+      "channel": "酒馆挑战",
+      "entries": 60,
+      "unique_icons": 30,
+      "with_icon": 60,
+      "bytes": 21738754
+    },
+    {
+      "channel_id": 257,
+      "channel": "空月之歌",
+      "entries": 32,
+      "unique_icons": 32,
+      "with_icon": 32,
+      "bytes": 8137507
+    },
+    {
+      "channel_id": 279,
+      "channel": "角色彩蛋",
+      "entries": 124,
+      "unique_icons": 124,
+      "with_icon": 124,
+      "bytes": 12470108
+    }
+  ]
+}

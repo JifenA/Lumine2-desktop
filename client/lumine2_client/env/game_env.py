@@ -569,6 +569,48 @@ class GeneralGameEnv(gym.Env):
             inputs.set_cursor_clip(None)
             self._cursor_clipped = False
 
+    def ui_click(self, point, *, frame_size=(1920, 1080), hold_ms=45, settle_ms=60,
+                 bbox=None, reference=None):
+        """Click a client-frame point with an absolute cursor move.
+
+        Used for precise 2D UI clicks resolved from OCR/text targets; the
+        cursor is confined to the game client area for the whole click.  When
+        the OCR reference frame and target bbox are given, the label region is
+        verified against the newest captured frame first and the click is
+        skipped if the region changed in the meantime.
+        """
+        from lumine2_client.env import ui_targeting as ui
+
+        self._check_realtime_input()
+        if self.game_hwnd is None:
+            raise RuntimeError("No game window is attached for a UI click")
+        focused, generation, _ = self.focus_state()
+        expected = self._action_focus_generation
+        if not focused or (expected is not None and generation != expected):
+            raise GameFocusLost("Game focus changed during the action")
+        verification = None
+        if bbox is not None and reference is not None:
+            with self.frame_lock:
+                live = None if self.frame_buffer is None else self.frame_buffer[..., :3].copy()
+                live_age_ms = (None if self.frame_captured_monotonic is None
+                               else (time.monotonic() - self.frame_captured_monotonic) * 1000)
+            verification = ui.verify_region_unchanged(reference, live, bbox)
+            verification["live_age_ms"] = None if live_age_ms is None else round(live_age_ms, 1)
+            if verification["ok"] and live_age_ms is not None and live_age_ms > self.max_frame_age_seconds * 1000:
+                verification.update(ok=False, reason="live_frame_stale")
+            if not verification["ok"]:
+                return {"skipped": True, "reason": verification["reason"], "verification": verification}
+        self._confine_cursor_to_game()
+        try:
+            result = ui.click_client_point(
+                self.game_hwnd, point, frame_size=frame_size,
+                hold_ms=hold_ms, settle_ms=settle_ms)
+            if verification is not None:
+                result["verification"] = verification
+            return result
+        finally:
+            self._release_cursor_clip()
+
     def step(self, action, *, keep_inputs=None, focus_generation=None):
         """Execute every slice of one batch, optionally keeping inputs held.
 

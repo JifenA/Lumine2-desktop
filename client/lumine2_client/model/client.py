@@ -363,7 +363,14 @@ class ModelClient:
             raise RuntimeError(f"Server reset failed: {exc}") from exc
 
 
-    def complete(self, messages: list, model=None, *, observation_index=None, refresh_action=False) -> str:
+    def complete(self, messages: list, model=None, *, observation_index=None, refresh_action=False,
+                 plain_chat=False) -> str:
+        """Send one completion request.
+
+        ``plain_chat`` sends a normal chat request (no ``action_only`` forcing
+        and no reasoning-history contract) and returns the raw reply text; it
+        is used for the UI icon-choice tool round trip.
+        """
         from time import perf_counter, time as wall_time
 
         self.last_reasoning_context = None
@@ -377,7 +384,9 @@ class ModelClient:
         headers = {"Content-Type": "application/json"}
         if refresh_action and self.supports_action_refresh:
             payload["refresh_action"] = True
-        if self.reasoning_history:
+        if plain_chat:
+            pass
+        elif self.reasoning_history:
             payload["include_reasoning_context"] = True
             if observation_index is not None:
                 # The server keeps this field in its history, so logged
@@ -447,7 +456,7 @@ class ModelClient:
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("Model API returned an empty message")
-        if not self.reasoning_history:
+        if plain_chat or not self.reasoning_history:
             # Instant mode: the server owns the sliding window; nothing to track here.
             return content
         # The server returns the sparse reasoning prefix it actually used, as

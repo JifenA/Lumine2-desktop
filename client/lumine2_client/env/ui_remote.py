@@ -1,0 +1,132 @@
+"""HTTP client for the server-side UI perception service (OCR + icon grounding).
+
+When ``LUMINE_UI_URL`` is configured (e.g. ``http://192.168.0.30:8010``) the
+game client no longer runs OCR locally: it JPEG-encodes the observation frame
+and sends the tool directives parsed from Lumine2's thought to the server,
+which returns ready-to-click plans (frame-pixel points).  The client keeps only
+capture, absolute cursor movement, clicking and verification.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+
+UI_URL_ENV = "LUMINE_UI_URL"
+_DISABLED_VALUES = {"0", "false", "off", "no"}
+
+
+def remote_ui_service_url(environ=None):
+    """Base URL of the UI perception service, or None when unset/disabled."""
+    env = os.environ if environ is None else environ
+    value = env.get(UI_URL_ENV, "").strip()
+    if not value or value.casefold() in _DISABLED_VALUES:
+        return None
+    if "://" not in value:
+        value = "http://" + value
+    return value.rstrip("/")
+
+
+class RemoteUiClient:
+    """Small requests-based client for ``POST /ui/locate`` and ``GET /health``."""
+
+    def __init__(self, base_url=None, *, timeout: float = 20.0, jpeg_quality: int = 92,
+                 session=None):
+        base = base_url if base_url is not None else remote_ui_service_url()
+        if not base:
+            raise ValueError(f"UI perception service URL is not configured ({UI_URL_ENV})")
+        self.base_url = base.rstrip("/")
+        self.timeout = float(timeout)
+        self.jpeg_quality = int(jpeg_quality)
+        self._session = session
+
+    def _session_or_create(self):
+        if self._session is None:
+            import requests
+
+            self._session = requests.Session()
+        return self._session
+
+    def encode_frame(self, frame) -> str:
+        """Encode a BGR frame as base64 JPEG text for the JSON request."""
+        import cv2
+        import numpy as np
+
+        image = np.ascontiguousarray(frame[..., :3]) if getattr(frame, "ndim", 0) == 3 else frame
+        ok, buffer = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+        if not ok:
+            raise RuntimeError("Failed to encode observation frame as JPEG")
+        return base64.b64encode(buffer.tobytes()).decode("ascii")
+
+    def locate(self, frame, directives, *, include_texts: bool = False,
+               include_icons: bool = True, timeout=None) -> dict:
+        """Ask the service to resolve directives on this frame."""
+        payload = {
+            "image": self.encode_frame(frame),
+            "directives": [
+                {"kind": str(d.get("kind", "click")),
+                 "target": str(d.get("target", "")),
+                 "explicit": bool(d.get("explicit", False))}
+                for d in directives
+            ],
+            "include_texts": bool(include_texts),
+            "include_icons": bool(include_icons),
+        }
+        started = time.perf_counter()
+        response = self._session_or_create().post(
+            self.base_url + "/ui/locate", json=payload,
+            timeout=timeout if timeout is not None else self.timeout)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise RuntimeError("UI service returned an unexpected payload")
+        data.setdefault("client_ms", round((time.perf_counter() - started) * 1000.0, 1))
+        return data
+
+    def health(self, timeout: float = 3.0) -> dict:
+        response = self._session_or_create().get(self.base_url + "/health", timeout=timeout)
+        response.raise_for_status()
+        return response.json()
+
+
+def plan_from_locate_response(response: dict, directives) -> tuple[dict | None, dict]:
+    """Pick the first resolved plan from a service response and build log info."""
+    frame_size = response.get("frame_size") or [0, 0]
+    results = response.get("results") or []
+    plan = None
+    summary = []
+    for res in results:
+        entry = res.get("plan") if isinstance(res, dict) else None
+        if isinstance(entry, dict):
+            plan_dict = dict(entry)
+            if not plan_dict.get("frame_size"):
+                plan_dict["frame_size"] = [int(frame_size[0]), int(frame_size[1])]
+            else:
+                plan_dict["frame_size"] = [int(v) for v in plan_dict["frame_size"]]
+            if plan is not None:
+                plan_dict = None
+        else:
+            plan_dict = None
+        if plan_dict is not None:
+            plan = plan_dict
+        if isinstance(res, dict):
+            summary.append({"kind": res.get("kind"), "target": res.get("target"),
+                            "reason": res.get("reason"), "tried": res.get("tried")})
+    ms = response.get("ms") or {}
+    info = {
+        "mode": "server",
+        "directives": [d.as_dict() if hasattr(d, "as_dict") else d for d in directives],
+        "results": summary,
+        "ocr_ms": ms.get("ocr"),
+        "icon_ms": ms.get("icons"),
+        "server_ms": ms.get("total"),
+        "client_ms": response.get("client_ms"),
+        "ocr_items": response.get("ocr_items"),
+        "icons": response.get("icons") or [],
+        "reason": "ok" if plan is not None else "no_match",
+    }
+    if plan is not None:
+        info["tried"] = next((item["tried"] for item in summary if item.get("reason") == "ok"),
+                             summary[0]["tried"] if summary else [])
+    return plan, info
