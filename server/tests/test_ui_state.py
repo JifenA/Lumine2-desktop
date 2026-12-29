@@ -61,6 +61,13 @@ class PanelFieldsTests(unittest.TestCase):
         self.assertEqual(panel["breadcrumb"]["text"], "璃月地中之盐")
         self.assertEqual(panel["confirm"]["text"], "传送")
 
+    def test_panel_fields_english_confirm_and_title(self):
+        items = [{"text": "Teleport Waypoint", "bbox": [1493, 19, 1700, 53], "score": 0.98},
+                 {"text": "Teleport", "bbox": [1660, 990, 1723, 1026], "score": 1.0}]
+        panel = um.panel_fields(items)
+        self.assertEqual(panel["title"]["text"], "Teleport Waypoint")
+        self.assertEqual(panel["confirm"]["text"], "Teleport")
+
 
 @unittest.skipUnless(FIXTURES_OK, "UI assets or captured map/bag frames are not available locally")
 class FixtureStateTests(unittest.TestCase):

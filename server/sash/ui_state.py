@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 
 from sash import ui_assets as ua
+from sash import ui_stability as stability
 
 DEFAULT_STATE_KEYS = (
     "in_main_ui", "in_big_map", "in_talk", "closable",
@@ -147,11 +148,14 @@ def observe(frame, pack: ua.AssetPack | None = None, *, engine=None, want=None,
     state = detect_state(frame, pack, extra_roles=extra_roles)
 
     frame_size = [int(frame.shape[1]), int(frame.shape[0])]
+    loading = bool(state["category"] == "unknown" and stability.is_loading_frame(frame))
     response: dict = {
         "frame_size": frame_size,
+        "loading": loading,
         "ui": {
             "category": state["category"],
             "flags": state["flags"],
+            "loading": loading,
         },
         "bag_page": state["bag_page"],
         "bag_page_label": state["bag_page_label"],

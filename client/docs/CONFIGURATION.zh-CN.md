@@ -351,3 +351,38 @@ server\.venv-windows\Scripts\python.exe tools\import_bettergi_map_assets.py --ch
 **实测（klvf-16，1920×1080）**：`"传送到凝露镇的七天神像"` → `map.teleport{target:"凝露镇", kind:"statue"}` → 回退 `map.travel`：从枫丹廷出发，6 次拖拽（3 次 SIFT + 2 次星图迷雾 hint + 1 次重新 SIFT 定位）、缩放到 0.32、4 次微调后点击锚点，面板「七天神像-冰 / 至冬凝露镇」匹配并传送，落地校验 `(7839.8, 7592.6)` 距落点 1.0，耗时 46.6s；同时 `/map/position` 在主界面枫丹廷给出 `(4497.2, 3635.5)`（12 内点，距最近锚点 12.7），与截图位置一致。
 
 **当前限制**：只覆盖提瓦特表层地图（不含层岩巨渊/渊下宫等多层地图与特殊传送）；星图迷雾/未探索区域无 SIFT 特征，长距离拖动依赖航位推算系数 0.81，跨屏误差过大时会在点击阶段失败（`target_not_clickable`/`panel_missing`）而不会误点传送确认；`travel_ratio` 上限受游戏滑杆限制（实测约 0.86），目标很远时需多次拖拽（默认最多 18 次，远距离可调 `max_drags` ≤ 40）；单次 `map.travel` 通常 30–60s；目标区域未在游戏内解锁时返回 `target_region_unexplored`；`/map/position` 偶发首帧为空，调用方应重试；地图资产与 `tp.json` 受 BetterGI 原始条款约束且不入库。
+
+### F.4 阶段三 M2：安全策略、稳定性、版本化与 `ui_eval`
+
+sidecar（v6）与客户端新增安全硬规则和回放评测。安全规则在 `UiSkillRuntime` 内强制执行，技能参数无法绕过。
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LUMINE_UI_REQUIRE_CONFIRM` | `1` | 高影响操作确认开关；设为 `0` 时关闭确认校验（仅建议探针/评测使用） |
+
+**安全硬规则**
+- **高影响操作确认**：`map.teleport` / `map.travel`（真正传送）只在调用来源为 `intent`（用户启动指令经 `route_instruction` 路由）或 `cli`（人工命令/评测）、或参数带 `"confirm": true`、或 `LUMINE_UI_DRY_RUN=1` 演练时执行；模型思考链发起的 `<ui_call>` 不带 `confirm` 会直接返回 `error="confirmation_required"` 且不发送任何输入。提示词已要求模型在用户明确要求时才传 `"confirm":true`。探测脚本 `SkillCall` 默认来源为 `intent`，不受影响。
+- **点击白名单**：每次点击前校验目标在画面内（否则 `click_out_of_frame`）且在识别计划给出的 bbox 内（±2px，否则 `click_not_in_target`）；技能不接受裸像素坐标。
+- **未知界面不乱按**：`ui.return_main` 在 `category=="unknown"`（含 `/ui/observe` 标记的 `loading` 黑屏/白屏帧）时立即失败 `ui_state_unknown`，不再盲按 ESC（`data.loading` 标明是否疑似加载帧）；已知界面（背包/菜单/大地图/对话/秘境）流程不变。
+- **单技能动作预算**：每次技能调用重置，点击 ≤24、按键 ≤24、拖拽 ≤48、滚动事件 ≤96、光标移动 ≤80；超限返回 `action_budget_exceeded`（总时长仍由 `skill_timeout` 默认 120s 限制）。焦点不在前台仍立即 `focus_lost`。
+- 阶段一/二错误码新增：`confirmation_required`、`click_out_of_frame`、`click_not_in_target`、`action_budget_exceeded`、`ui_state_unknown`（`ui.return_main`）。
+
+**稳定性与校验**
+- `/ui/observe` 新增 `loading`（顶层与 `ui.loading`）：仅当界面不可识别且画面为黑屏/白屏/纯色时为 true；`ui.observe` 技能返回 `data.loading` 并在摘要追加“（加载中）”。
+- 客户端 `UiSkillRuntime.click_and_verify(point, frame_size, ...)` 提供“点击后帧差校验”原语：返回 `{ok, changed, reason, diff, click, attempts}`，期望变化但画面未变时 `reason="ui_not_responding"`；`ui_policy.verify_frames(before, after, roi, expect_change)` 可直接复用。原有 `wait_stable` / `map.teleport` 的点击后面板/帧差重试逻辑保留。
+
+**多分辨率 / 版本化**
+- 模板/ROI/锚点按帧宽相对 `reference_size`(1920×1080) 缩放；720p/900p/1080p/1440p/2160p 回归通过（24 锚点误差 ≤8px，720/900p 因模板变小引入 0.004 阈值边距防 1 个边界误检）。面板 OCR 关键词支持中文与英文（`Teleport Waypoint`/`Statue of The Seven`/`Domain`、`Teleport`/`Confirm`/`OK`），其余语种仍依赖模板回退。
+- `/health` 新增 `assets_version`（如 `v1+bgi.0.68.1-alpha.1`）、`reference_size` 及 `assets.version/bettergi_version/assets_version/reference_size`，用于确认模板资产版本是否匹配。
+
+**回放评测 `ui_eval`**
+
+```bash
+cd client
+python -m lumine2_client.env.ui_eval --suite lumine2_client/env/eval_suites/ui_suite.jsonl --json report.json
+```
+
+- 套件为 JSONL（文件或目录），每行：`{"name","scenario","skill":{"name","args","source"},"expect":{"ok","error","summary_contains","summary_not_contains","clicks","max_clicks","max_ms","forbid_actions","forbid_clicks","misoperations"}}`；内置场景：`observe_main`、`return_main_bag`、`unknown_ui_stops`、`teleport_visible_pin`、`teleport_requires_confirm`、`map_position`。默认套件 7 条用例（7/7 通过、`misoperations=0`）；任一用例失败或存在误操作时退出码 1，可作为回归门禁。
+- 指标：成功率、平均耗时（模拟时钟，确定性）、逐用例动作序列与误操作数（命中 `forbid_actions` / `forbid_clicks` 的输入次数须为 0）。
+
+**当前限制**：`ui_eval` 为脚本化假环境 + 真实技能代码的离线回放，不直接重放任意录制的真实帧序列；动作预算为内置默认值；`loading` 仅识别空白/纯色帧，复杂过场动画仍会落入 `unknown`（此时技能按安全规则停止，不误操作）。

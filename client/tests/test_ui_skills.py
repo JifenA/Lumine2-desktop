@@ -343,14 +343,65 @@ class UiReturnMainSkillTests(unittest.TestCase):
         self.assertEqual(game.state, "main")
         self.assertIn(("space", True), game.keys)
 
-    def test_unknown_stubborn_ui_fails_after_six_attempts(self):
+    def test_unknown_ui_fails_without_blind_input(self):
+        # M2 safety rule: an unclassified screen (could be loading or a
+        # purchase dialog) must not receive blind ESC presses or clicks.
         game, remote, runtime = make_runtime(self, "unknown")
         game.ignore_esc = True
+        result = runtime.run(SkillCall("ui.return_main", {}, "intent"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "ui_state_unknown")
+        self.assertEqual(len(result.data["steps"]), 1)
+        self.assertEqual(result.data["steps"][0]["action"], "stop")
+        self.assertEqual(game.keys, [])
+        self.assertEqual(game.clicks, [])
+
+    def test_known_stubborn_ui_fails_after_six_attempts(self):
+        clock = Clock()
+        game = FakeGame("menu", clock=clock)
+        game.ignore_esc = True
+        remote = FakeRemote(game)
+        remote._state_payload_orig = remote._state_payload
+
+        def stubborn(want):
+            payload = remote._state_payload_orig(want)
+            payload["ui"] = {"category": "menu", "flags": {}}
+            return payload
+
+        remote._state_payload = stubborn
+        runtime = UiSkillRuntime(game, remote, logger=lambda *a, **k: None,
+                                 sleep=clock.sleep, clock=clock.monotonic)
         result = runtime.run(SkillCall("ui.return_main", {}, "intent"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "return_main_failed")
         self.assertEqual(len(result.data["steps"]), 6)
         self.assertEqual(sum(1 for key, down in game.keys if key == "esc" and down), 6)
+
+    def test_loading_unknown_is_reported_and_not_pressed(self):
+        clock = Clock()
+        game = FakeGame("unknown", clock=clock)
+        remote = FakeRemote(game)
+        orig = remote._state_payload
+
+        def loading(want):
+            payload = orig(want)
+            payload["loading"] = True
+            payload["ui"]["loading"] = True
+            return payload
+
+        remote._state_payload = loading
+        runtime = UiSkillRuntime(game, remote, logger=lambda *a, **k: None,
+                                 sleep=clock.sleep, clock=clock.monotonic)
+        observe = runtime.run(SkillCall("ui.observe", {}, "cli"))
+        self.assertTrue(observe.ok)
+        self.assertTrue(observe.data["loading"])
+        self.assertIn("加载中", observe.summary)
+        result = runtime.run(SkillCall("ui.return_main", {}, "intent"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "ui_state_unknown")
+        self.assertTrue(result.data["loading"])
+        self.assertEqual(game.keys, [])
+        self.assertEqual(game.clicks, [])
 
     def test_dry_run_records_without_input(self):
         game, remote, runtime = make_runtime(self, "bag")

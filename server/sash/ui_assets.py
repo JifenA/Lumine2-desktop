@@ -49,6 +49,14 @@ class AssetPack:
     states: dict[str, dict]
     map_config: dict
     manifest_mtime: float
+    version: int = 0
+    bettergi_version: str = ""
+    locale_overrides: dict = field(default_factory=dict)
+
+    @property
+    def assets_version(self) -> str:
+        """Human-readable asset pack version, e.g. ``v1+bgi.0.68.1-alpha.1``."""
+        return format_assets_version(self.version, self.bettergi_version)
 
     def by_role(self, *roles: str) -> list[TemplateSpec]:
         return [t for t in self.templates.values() if t.role in roles]
@@ -110,6 +118,16 @@ def normalize_target(text: str) -> str:
     return re.sub(r"[\s，,。.、；;：:！!？?·•\-—_/\\|()（）\[\]【】<>《》「」『』“”\"']+", "", text)
 
 
+def format_assets_version(version, bettergi_version="") -> str:
+    """Stable version string reported in /health for cache/compat checks."""
+    try:
+        major = int(version)
+    except (TypeError, ValueError):
+        major = 0
+    suffix = str(bettergi_version or "").strip()
+    return f"v{major}+bgi.{suffix}" if suffix else f"v{major}"
+
+
 def assets_dir(dir_or_none=None) -> Path:
     if dir_or_none is not None:
         return Path(dir_or_none)
@@ -161,6 +179,9 @@ def load_assets(dir_or_none=None, *, force: bool = False) -> AssetPack | None:
         states=dict(manifest.get("states") or {}),
         map_config=dict(manifest.get("map") or {}),
         manifest_mtime=mtime,
+        version=int(manifest.get("version") or 0),
+        bettergi_version=str(manifest.get("bettergi_version") or ""),
+        locale_overrides=dict(manifest.get("locale_overrides") or {}),
     )
     _PACK_CACHE[key] = (mtime, pack)
     return pack

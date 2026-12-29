@@ -15,6 +15,7 @@ import json
 import time
 
 from lumine2_client.env.ui_names import name_matches
+from lumine2_client.env.ui_policy import ActionBudget, UiPolicy, verify_frames
 from lumine2_client.env.ui_targeting import frame_change
 
 CATEGORY_LABELS = {
@@ -135,7 +136,8 @@ class UiSkillRuntime:
     """Local executor for the deterministic UI skills."""
 
     def __init__(self, game, remote, *, dry_run: bool = False, logger=print, regions=None,
-                 skill_timeout: float = 120.0, sleep=None, clock=None, remote_timeout: float = 45.0):
+                 skill_timeout: float = 120.0, sleep=None, clock=None, remote_timeout: float = 45.0,
+                 policy: UiPolicy | None = None):
         self.game = game
         self.remote = remote
         self.dry_run = bool(dry_run)
@@ -145,6 +147,9 @@ class UiSkillRuntime:
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
         self.remote_timeout = float(remote_timeout)
+        self.policy = policy or UiPolicy.from_env()
+        self._budget = ActionBudget(self.policy)
+        self._call_source = "cli"
         self.last_frame_id = None
         self.last_frame_size = (1920, 1080)
         self.actions: list[dict] = []
@@ -218,6 +223,7 @@ class UiSkillRuntime:
         key_name = str(key).lower()
         self._require_focus()
         self._check_stop()
+        self._budget.spend("key")
         if self.dry_run:
             record = {"dry_run": True, "key": key_name, "hold_ms": int(hold_ms)}
             self.actions.append({"type": "press", **record})
@@ -256,7 +262,8 @@ class UiSkillRuntime:
         if frame_size is None:
             frame_size = self.last_frame_size
         size = (int(frame_size[0]), int(frame_size[1]))
-        target = [int(point[0]), int(point[1])]
+        target = list(self.policy.validate_click(point, size, bbox=bbox))
+        self._budget.spend("click")
         if self.dry_run:
             record = {"dry_run": True, "frame_point": target, "frame_size": list(size)}
             self.actions.append({"type": "click", **record})
@@ -311,6 +318,7 @@ class UiSkillRuntime:
             frame_size = self.last_frame_size
         size = (int(frame_size[0]), int(frame_size[1]))
         target = [int(point[0]), int(point[1])]
+        self._budget.spend("move")
         if self.dry_run:
             record = {"dry_run": True, "frame_point": target, "frame_size": list(size)}
             self.actions.append({"type": "move_cursor", **record})
@@ -343,6 +351,7 @@ class UiSkillRuntime:
         self._require_focus()
         self._check_stop()
         value = int(notches)
+        self._budget.spend("scroll")
         if self.dry_run:
             record = {"dry_run": True, "notches": value}
             self.actions.append({"type": "scroll", **record})
@@ -379,6 +388,7 @@ class UiSkillRuntime:
         size = (int(frame_size[0]), int(frame_size[1]))
         start_point = [int(round(start[0])), int(round(start[1]))]
         end_point = [int(round(end[0])), int(round(end[1]))]
+        self._budget.spend("drag")
         if self.dry_run:
             record = {"dry_run": True, "from": start_point, "to": end_point, "frame_size": list(size)}
             self.actions.append({"type": "drag", **record})
@@ -441,6 +451,35 @@ class UiSkillRuntime:
                 return current
             previous = current
         return previous
+
+    def click_and_verify(self, point, frame_size=None, *, reference=None, bbox=None,
+                         expect_change: bool = True, timeout: float = 0.8,
+                         interval: float = 0.15, roi=None) -> dict:
+        """Click and confirm the frame visibly changed (or stayed unchanged).
+
+        Returns ``verify_frames`` result plus ``click``/``attempts``.  A
+        missing change yields ``ok=False, reason="ui_not_responding"`` so
+        callers can report a structured failure instead of clicking again
+        blindly.
+        """
+        before = reference if reference is not None else self.capture()
+        click_result = self.click_point(point, frame_size=frame_size, bbox=bbox, reference=before)
+        if self.dry_run:
+            return {"ok": True, "changed": None, "reason": "dry_run", "diff": None,
+                    "click": click_result, "attempts": 0}
+        deadline = min(self._deadline if self._deadline is not None else float("inf"),
+                       self._now() + max(0.0, float(timeout)))
+        attempts = 0
+        check = {"ok": False, "changed": None, "reason": "ui_not_responding", "diff": None}
+        while True:
+            attempts += 1
+            check = verify_frames(before, self.capture(), roi=roi, expect_change=expect_change)
+            if not expect_change or check.get("ok") or self._now() >= deadline:
+                break
+            self.wait(interval)
+        check["click"] = click_result
+        check["attempts"] = attempts
+        return check
 
     # ── sidecar RPC wrappers ──────────────────────────────────────────────
 
@@ -539,10 +578,13 @@ class UiSkillRuntime:
             return SkillResult(False, name or "unknown", f"未知工具：{name or '(空)'}",
                                error="unknown_skill", next_hints=list(TOOL_CATALOG))
         self.actions = []
+        self._budget.reset()
+        self._call_source = str(call.source or "cli")
         self._deadline = self._now() + self.skill_timeout
         started = self._now()
         try:
             self._check_deadline()
+            self.policy.check_high_impact(name, args, self._call_source, dry_run=self.dry_run)
             result = handler(args)
         except SkillError as exc:
             result = SkillResult(False, name, exc.message, error=exc.code,
@@ -578,9 +620,11 @@ class UiSkillRuntime:
         bag_page = obs.get("bag_page")
         bag_label = obs.get("bag_page_label")
         frame_size = self._frame_size(frame, obs)
+        loading = bool(obs.get("loading") or flags.get("loading"))
         data = {
             "category": category,
             "flags": flags,
+            "loading": loading,
             "bag_page": bag_page,
             "bag_page_label": bag_label,
             "templates": [
@@ -591,6 +635,8 @@ class UiSkillRuntime:
             "frame_size": list(frame_size),
         }
         summary = f"当前在{CATEGORY_LABELS.get(category, category)}"
+        if loading:
+            summary += "（加载中）"
         map_info = obs.get("map") if isinstance(obs.get("map"), dict) else None
         if map_info:
             data["map"] = {key: map_info.get(key) for key in
@@ -659,6 +705,19 @@ class UiSkillRuntime:
                 self.press("space")
                 self.wait(0.4)
                 continue
+            if category == "unknown":
+                # Hard safety rule: never blind-press ESC / click on a screen we
+                # cannot classify (could be a loading screen, a dialog or a
+                # purchase confirmation).  Fail fast with a structured error.
+                loading = bool(obs.get("loading") or flags.get("loading"))
+                steps.append({"attempt": attempt + 1, "category": category, "action": "stop",
+                              "reason": "unknown_ui", "loading": loading})
+                return SkillResult(False, tool,
+                                   "当前界面无法识别（可能在加载中），已停止操作，未执行任何按键或点击",
+                                   error="ui_state_unknown",
+                                   data={"attempts": attempt + 1, "category": category,
+                                         "loading": loading, "steps": steps},
+                                   next_hints=["等待加载完成或人工确认游戏画面后重试；可先调用 ui.observe 查看界面"])
             if category in ("bag", "menu", "big_map", "domain"):
                 if category == "menu" or flags.get("prompt_dialog"):
                     preference = CANCEL_TEMPLATE_PREFERENCE
@@ -688,7 +747,7 @@ class UiSkillRuntime:
                     self.press("esc")
                 self.wait(0.45)
                 continue
-            # unknown / domain without a close template
+            # Known categories without a close template (talk/unknown are handled above).
             if self.dry_run:
                 steps.append({"attempt": attempt + 1, "category": category, "action": "key:esc", "dry_run": True})
                 return SkillResult(True, tool, "演练：当前界面未知，将按 ESC 尝试返回主界面",

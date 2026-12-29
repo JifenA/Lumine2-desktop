@@ -283,3 +283,34 @@ POST /map/position  {"image": b64} ->
 - 复现：本地 `start_services.ps1` 起 8010 sidecar（`/health.version=5`、`map.loaded=true`），同步 `client/lumine2_client/env/{map_skills,ui_remote,ui_skills,ui_intent}.py` 到远程 `D:/Lumine2/client/lumine2_client/env/`，`map_args.json` 设 `{"mode":"prompt","prompt":"传送到凝露镇的七天神像","skill_timeout":240}`，远程以计划任务运行 `map_probe.py`（即 `.workbuddy/wiki_icons/map/remote/map_skill_probe.py`）。
 
 **已知限制**：只覆盖提瓦特表层地图（不含层岩巨渊/渊下宫等多层地图）；`travel_ratio` 上限定在滑杆可达范围附近，不同分辨率需重标定点击/拖拽安全区像素比例（已按 1920 基准缩放）；星图迷雾区域无 SIFT 特征，长距离拖动完全依赖 `PAN_EFFICIENCY=0.81` 的航位推算，误差过大时会在放大后微调失败（`target_not_clickable`）或点空（`panel_missing`），不会误传；目标区域未在游戏内解锁时返回 `target_region_unexplored`；单次 `map.travel` 通常 30–60s，默认技能超时 120s；`/map/position` 初次调用偶尔空帧失败，调用方需重试一次（`map.position` 技能已内置）。
+
+### 11.3 M2 已实现：稳定性 + 安全策略 + 多分辨率/资产版本化 + `ui_eval` 初版（2026-12-29）
+
+**稳定性（`server/sash/ui_stability.py` + 客户端校验原语）**
+
+- `server/sash/ui_stability.py`：`frame_diff(before, after, roi, pixel_threshold)`（ROI 内 `mean_abs`/`max_abs`/`changed_fraction`，尺寸不符或 ROI 越界返回 None）、`is_loading_frame`（平坦帧 std≤2.5 或均值≤12 黑屏 / ≥243 高亮）、`wait_stable(frame_provider, roi, timeout, interval, diff_eps, mean_eps, sleep, clock)`（连续两帧变化比例≤1% 且平均差≤2.0 判稳定；超时返回最后一帧与 `stable:false`）、`verify_click(before, after, roi, expect_change)`（返回 `ok/changed/diff/reason`，期望变化但没变时 `reason="ui_not_responding"`，期望不变却变了 `unexpected_change`）。
+- `/ui/observe` 新增 `loading`（顶层与 `ui.loading` 均输出）：仅当分类为 `unknown` 且画面是黑屏/白屏/纯色时置 true，主界面/地图/背包等不会误标。
+- 客户端 `ui_policy.verify_frames` 与 sidecar 同语义（复用 `ui_targeting.frame_change`，不增加网络往返）；`UiSkillRuntime.click_and_verify(point, frame_size, reference, bbox, expect_change, timeout, roi)` 封装“点前帧→点击→轮询帧差”：超时未变化返回 `{ok:false, reason:"ui_not_responding", attempts, click}`；dry-run 返回 `reason:"dry_run"` 不输入。阶段一的 `map.teleport` 等已有自己的“点击后面板/帧差重试一次”逻辑；未知界面（含 loading）由安全规则直接失败，不盲按。
+- `ui.observe` 技能返回 `data.loading`，摘要追加“（加载中）”。
+
+**安全策略（`client/lumine2_client/env/ui_policy.py`，在 `UiSkillRuntime` 硬执行）**
+
+- **高影响操作确认**：`map.teleport` / `map.travel` 仅在调用来源为 `intent`（用户启动指令路由）或 `cli`（人工/评测命令）、或参数 `confirm=true`、或 `dry_run` 演练时放行；模型思考链 `<ui_call>` 不带 `confirm` 直接返回 `error="confirmation_required"` 且零输入。可用 `LUMINE_UI_REQUIRE_CONFIRM=0` 关闭（探针/评测用）；提示词段落已补充该规则与 `"confirm":true` 写法。
+- **点击白名单**：`click_point` 校验目标在画面内（`click_out_of_frame`）且当识别计划提供 bbox 时点必须落在 bbox（±2px 容差，`click_not_in_target`）；技能参数不接受裸像素坐标，坐标只来自模板/OCR/锚点/路线规划的识别结果。焦点守卫在任何输入前执行（`focus_lost`，原有）。
+- **未知界面不乱按**：`ui.return_main` 遇到 `category=="unknown"`（含加载中）立即返回 `error="ui_state_unknown"`（`data.loading` 标记是否黑/白屏），不再按 ESC；已知类别（bag/menu/big_map/domain/prompt/talk）流程不变，已知类别卡死仍 6 次后 `return_main_failed`。
+- **单技能动作预算**（每次 `run()` 重置）：点击 ≤24、按键 ≤24、拖拽 ≤48、滚动事件 ≤96、光标移动 ≤80；超限抛 `error="action_budget_exceeded"` 安全中止（总时长仍由 `skill_timeout` 120s 约束；实测 `map.travel` 约 10 次拖拽 + 十几次滚动、`bag.scan` ≤ 数十次滚动均在预算内）。
+
+**多分辨率 / 多语言 / 资产版本化**
+
+- 回归测试覆盖 1280×720、1600×900、1920×1080、2560×1440、3840×2160（由实测 1080p 大地图帧缩放）：状态分类均为 `big_map`、24 个传送锚点全部命中且与参考缩放位置误差 ≤8px。修复：小地图（<0.95×参考尺寸）下锚点模板匹配阈值增加 0.004 边距（720p/900p 原来各有 1 个 0.9209 边界误检），1080p 及以上不变。
+- 面板 OCR 关键词增加英文兜底：标题 `Teleport Waypoint`/`Statue of The Seven`/`Domain`，确认按钮 `Teleport`/`Confirm`/`OK`；`go_teleport` 模板仍作为语言无关回退。完整多语言（其他语种 OCR 文案/字体）仍未覆盖。
+- 资产版本化：`AssetPack` 增加 `version/bettergi_version/locale_overrides` 与 `assets_version` 属性（`v1+bgi.0.68.1-alpha.1`）；`/health`（`SERVICE_VERSION=6`）新增顶层 `assets_version`、`reference_size` 及 `assets.version/bettergi_version/assets_version/reference_size`，客户端/运维可据此判断模板资产是否需要重新导入。
+
+**`ui_eval` 回放评测初版（`client/lumine2_client/env/ui_eval.py`）**
+
+- JSONL 用例（文件或目录）：`{name, scenario, skill:{name,args,source}, expect:{ok,error,summary_contains,summary_not_contains,clicks,max_clicks,max_ms,forbid_actions,forbid_clicks,misoperations}}`；内置 6 个确定性脚本场景（`observe_main`、`return_main_bag`、`unknown_ui_stops`、`teleport_visible_pin`、`teleport_requires_confirm`、`map_position`），用假 Game/Sidecar + 模拟时钟驱动真实 `UiSkillRuntime`；默认套件 `client/lumine2_client/env/eval_suites/ui_suite.jsonl` 7 条用例。
+- 指标：成功率、平均耗时（模拟时钟，确定性）、逐用例动作序列与**误操作数**（命中 `forbid_actions` / `forbid_clicks` 的输入次数，必须为 0）；CLI：`python -m lumine2_client.env.ui_eval [--suite <path>] [--json out.json]`，任一用例失败或误操作 >0 时退出码 1，可直接作为回归门禁。当前默认套件结果：7/7 通过，`misoperations=0`，平均 763ms（模拟）。
+
+**测试与验收**：服务端新增 `server/tests/test_ui_stability.py`（14）、`server/tests/test_ui_resolution.py`（3，含 `/health` 版本断言）、`test_ui_assets.py` 版本字段、`test_ui_state.py` 英文确认词；服务端 UI 测试 67 + 地图 31 全过（`test_ui_*.py`、`test_map_*.py`）。客户端新增 `tests/test_ui_policy.py`（16：确认/来源/演练/开关、白名单、预算、`click_and_verify`、`verify_frames`）与 `tests/test_ui_eval.py`（7：默认套件、误操作统计、失败检查、CLI）；原 `test_ui_skills` 未知界面用例改为“禁止盲按”、`test_map_skills` 的 `map.travel` 用例来源由 `ui_call` 改为 `intent`（测试语义为显式用户指令）；客户端全套 **238 tests OK (skipped=3)**。8010 sidecar 已重启为 v6（`assets_version=v1+bgi.0.68.1-alpha.1`、`reference_size=1920x1080`、`map.loaded=true`、`warmed=true`）。
+
+**限制**：`ui_eval` 当前是“脚本化假环境 + 真实技能代码”的确定性回放，不直接重放任意录制的真实帧序列（实时 sidecar 感知回放可后续作为第二类用例扩展）；动作预算为常量默认值（未做参数化 CLI 配置）；点击白名单对没有 bbox 的规划点（如地图路线投影点）只能做画面范围校验，依赖服务端计划本身的可靠性；多语言仅补英文关键词与模板回退。

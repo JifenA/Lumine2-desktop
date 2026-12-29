@@ -346,3 +346,38 @@ server\.venv-windows\Scripts\python.exe tools\import_bettergi_map_assets.py --ch
 **Live result (klvf-16, 1920×1080)**: `"传送到凝露镇的七天神像"` → `map.teleport{target:"凝露镇", kind:"statue"}` → fallback `map.travel`: starting in 枫丹廷, 6 drags (3 SIFT + 2 dead-reckoning hint over starry fog + 1 SIFT re-lock), zoom to 0.32, 4 fine drags, pin click, panel「七天神像-冰 / 至冬凝露镇」matched and 传送 clicked; landing verified at `(7839.8, 7592.6)`, 1.0 unit from the anchor, 46.6s total. `/map/position` on the main-UI frame reported `(4497.2, 3635.5)` in 枫丹廷 (12 inliers, 12.7 from the nearest waypoint), matching the frame.
 
 **Current limits**: Teyvat surface map only (no Chasm/Enkanomiya underground layers or special teleports); unexplored starry-fog areas have no SIFT features, so long pans rely on the 0.81 dead-reckoning factor and a large accumulated error fails safely at click time (`target_not_clickable`/`panel_missing`) without confirming a wrong teleport; the slider caps the travel zoom ratio (~0.86 on the live build), so far targets may need many drags (default 18, raise `max_drags` up to 40); a `map.travel` usually takes 30–60s; regions not unlocked in-game end in `target_region_unexplored`; `/map/position` occasionally returns null on the very first frame and callers should retry; map assets and `tp.json` remain under BetterGI's original terms and are not committed.
+
+### F.4 Stage-3 M2: Safety Policy, Stability, Versioning and `ui_eval`
+
+Sidecar v6 and the client add hard safety rules and an offline replay evaluator. The safety rules are enforced inside `UiSkillRuntime`; skill arguments cannot bypass them.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `LUMINE_UI_REQUIRE_CONFIRM` | `1` | High-impact confirmation switch; `0` disables the confirmation check (probes/evals only) |
+
+**Hard safety rules**
+- **High-impact confirmation**: `map.teleport` / `map.travel` really teleport the player and only run when the call source is `intent` (startup instruction routed by `route_instruction`) or `cli` (operator/eval), when the arguments carry `"confirm": true`, or when `LUMINE_UI_DRY_RUN=1`. A model `<ui_call>` without `confirm` returns `error="confirmation_required"` and sends zero input. The prompt now tells the model to pass `"confirm":true` only when the user explicitly asked. Probe `SkillCall`s default to `intent` and keep working.
+- **Click whitelist**: every click is checked to be inside the frame (`click_out_of_frame`) and, when the perception plan supplied a bbox, inside that bbox (±2px, `click_not_in_target`). Skills never accept raw pixel coordinates from the model.
+- **No blind input on unknown screens**: `ui.return_main` fails immediately with `ui_state_unknown` when `category=="unknown"` (including frames flagged `loading` by `/ui/observe`), instead of pressing ESC; `data.loading` reports whether the frame looked like a loading screen. Known categories (bag/menu/big-map/talk/domain) behave as before.
+- **Per-skill action budget** (reset on every skill call): clicks ≤24, key presses ≤24, drags ≤48, wheel events ≤96, cursor moves ≤80; exceeding a cap aborts with `action_budget_exceeded` (the wall-clock cap stays `skill_timeout`, default 120s). Focus loss still aborts immediately with `focus_lost`.
+- New error codes: `confirmation_required`, `click_out_of_frame`, `click_not_in_target`, `action_budget_exceeded`, `ui_state_unknown`.
+
+**Stability and verification**
+- `/ui/observe` adds `loading` (top level and `ui.loading`): true only when the UI is unclassified and the frame is black/white/flat; the `ui.observe` skill returns `data.loading` and appends “（加载中）” to its summary.
+- `UiSkillRuntime.click_and_verify(point, frame_size, ...)` clicks and verifies the frame difference: returns `{ok, changed, reason, diff, click, attempts}` with `reason="ui_not_responding"` when a change was expected but the frame stayed still; `ui_policy.verify_frames(before, after, roi, expect_change)` is reusable directly. The existing `wait_stable` and `map.teleport` retry-after-click logic remain.
+
+**Multi-resolution / versioning**
+- Templates, ROIs and anchors scale with frame width relative to `reference_size` (1920×1080); regressions pass at 720p/900p/1080p/1440p/2160p (24 anchors within 8px). Downscaled frames (<0.95× reference) get a +0.004 marker threshold margin, removing one borderline false positive at 720p/900p while leaving 1080p+ unchanged. Panel OCR keywords accept Chinese and English (`Teleport Waypoint`/`Statue of The Seven`/`Domain`, `Teleport`/`Confirm`/`OK`); other languages still rely on template fallback.
+- `/health` now reports `assets_version` (e.g. `v1+bgi.0.68.1-alpha.1`), `reference_size` and `assets.version/bettergi_version/assets_version/reference_size` so clients/operators can tell whether the local template assets match.
+
+**Replay evaluator `ui_eval`**
+
+```bash
+cd client
+python -m lumine2_client.env.ui_eval --suite lumine2_client/env/eval_suites/ui_suite.jsonl --json report.json
+```
+
+- Suites are JSONL files or directories of them; each line: `{"name","scenario","skill":{"name","args","source"},"expect":{"ok","error","summary_contains","summary_not_contains","clicks","max_clicks","max_ms","forbid_actions","forbid_clicks","misoperations"}}`. Built-in scenarios: `observe_main`, `return_main_bag`, `unknown_ui_stops`, `teleport_visible_pin`, `teleport_requires_confirm`, `map_position`. The bundled suite has 7 cases (7/7 pass, `misoperations=0`); exit code is 1 on any failed case or misoperation, so it can gate regressions.
+- Metrics: success rate, average simulated duration, per-case action sequence and misoperation count (inputs matching `forbid_actions` / `forbid_clicks`, must be 0).
+
+**Current limits**: `ui_eval` replays deterministic scripted fake environments plus the real skill code (not arbitrary recorded live frame streams yet); budgets are built-in defaults; `loading` only recognises blank/dark/bright frames, so complex cutscenes stay `unknown` and skills stop safely there.

@@ -95,6 +95,12 @@ class AssetPackTests(unittest.TestCase):
         self.assertEqual(ua.frame_scale(self.frame, (640, 360)), 1.0)
         self.assertEqual(ua.scale_box([0, 0, 640, 360], 0.5, 1920, 1080), (0, 0, 320, 180))
 
+    def test_asset_version_fields(self):
+        self.assertEqual(self.pack.version, 1)
+        self.assertEqual(self.pack.assets_version, "v1")
+        self.assertEqual(ua.format_assets_version(2, "0.68.1-alpha.1"), "v2+bgi.0.68.1-alpha.1")
+        self.assertEqual(ua.format_assets_version(None), "v0")
+
 
 if __name__ == "__main__":
     unittest.main()

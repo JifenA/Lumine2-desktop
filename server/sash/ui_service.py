@@ -45,7 +45,7 @@ from sash import ui_state as us
 from sash.ui_perception import PerceptionEngine, decode_image
 
 SERVICE_NAME = "ui-perceive"
-SERVICE_VERSION = 5
+SERVICE_VERSION = 6
 CAPABILITIES = [
     "ui.locate", "ui.observe", "map.markers", "ui.click_template",
     "bag.scan_frame", "bag.meta", "bag.recognize_icon",
@@ -69,7 +69,7 @@ def start_warmup() -> threading.Thread:
 def _assets_summary() -> dict:
     pack = ua.load_assets()
     if pack is None:
-        return {"loaded": False, "dir": str(ua.assets_dir())}
+        return {"loaded": False, "dir": str(ua.assets_dir()), "assets_version": None}
     groups: dict[str, int] = {}
     for spec in pack.templates.values():
         groups[spec.role] = groups.get(spec.role, 0) + 1
@@ -78,6 +78,10 @@ def _assets_summary() -> dict:
         "dir": str(pack.directory),
         "templates": len(pack.templates),
         "groups": groups,
+        "version": pack.version,
+        "bettergi_version": pack.bettergi_version,
+        "assets_version": pack.assets_version,
+        "reference_size": list(pack.reference_size),
     }
 
 
@@ -93,6 +97,7 @@ app = FastAPI(title="Lumine UI Perception", lifespan=lifespan)
 @app.get("/health")
 def health():
     models_info = umodels.models_summary()
+    assets_info = _assets_summary()
     return {
         "ok": True,
         "service": SERVICE_NAME,
@@ -101,7 +106,9 @@ def health():
         "warmup_error": ENGINE.warmup_error,
         "templates": [template.key for template in ENGINE.templates],
         "capabilities": CAPABILITIES,
-        "assets": _assets_summary(),
+        "assets_version": assets_info.get("assets_version"),
+        "reference_size": assets_info.get("reference_size"),
+        "assets": assets_info,
         "models": models_info,
         "bag": {
             "recognizer_mode": irec.default_mode(),

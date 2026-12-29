@@ -14,8 +14,17 @@ import time
 from sash import ui_assets as ua
 
 DEFAULT_CLASSES = ("teleport_waypoint", "statue_of_the_seven", "domain", "domain2")
-TITLE_KEYWORDS = ("传送锚点", "七天神像", "秘境", "征讨领域", "深境螺旋", "尘歌壶", "传送点")
+TITLE_KEYWORDS = (
+    "传送锚点", "七天神像", "秘境", "征讨领域", "深境螺旋", "尘歌壶", "传送点",
+    "Teleport Waypoint", "Statue of The Seven", "Domain",
+)
 CLOSE_TEXTS = {"x", "×", "✕", "✖", "╳", "close", "关闭", "关掉"}
+CONFIRM_TEXTS = {"确定", "确认", "teleport", "confirm", "ok"}
+# Downscaled frames (1280x720 / 1600x900) shrink the pin template to ~21x30px;
+# matching scores spread wider and one borderline false positive appeared at the
+# 0.92 waypoint threshold (score 0.9209 at 720p, 0 false positives at 1080p).
+# Add a tiny margin only when the frame is smaller than the 1920x1080 reference.
+DOWNSCALE_THRESHOLD_MARGIN = 0.004
 
 
 def _matches_class(spec: ua.TemplateSpec, class_name: str) -> bool:
@@ -53,11 +62,18 @@ def markers(frame, pack: ua.AssetPack | None = None, *, classes=None, threshold=
              if spec.role == "map_marker" and any(_matches_class(spec, c) for c in wanted)]
     frame_h, frame_w = frame.shape[:2]
     forbidden = _active_forbidden_regions(pack, panel_open, (frame_w, frame_h))
+    base_scale = frame_w / float(pack.reference_size[0])
     found: list[dict] = []
     for spec in specs:
+        if threshold is not None:
+            threshold_use = threshold
+        else:
+            threshold_use = spec.threshold
+            if base_scale < 0.95:
+                threshold_use += DOWNSCALE_THRESHOLD_MARGIN
         hits = ua.candidate_hits(
             frame, spec,
-            threshold=threshold if threshold is not None else spec.threshold,
+            threshold=threshold_use,
             scales=scales,
             reference_size=pack.reference_size,
             max_candidates=80,
@@ -129,8 +145,9 @@ def panel_fields(ocr_items, *, frame_size=(1920, 1080)) -> dict:
     # Title: top band of the panel, known header keywords first.
     top_band = [it for it in in_panel if center(it)[1] <= 90 * scale]
     for keyword in TITLE_KEYWORDS:
+        key_text = keyword.casefold()
         for it in sorted(top_band, key=lambda i: -_item_score(i)):
-            if keyword in _item_text(it):
+            if key_text in _item_text(it).casefold():
                 panel["title"] = _item_dict(it)
                 break
         if panel["title"] is not None:
@@ -148,11 +165,13 @@ def panel_fields(ocr_items, *, frame_size=(1920, 1080)) -> dict:
             "items": [_item_dict(it) for it in crumb_items],
         }
 
-    # Confirm button: bottom of panel, short text containing 传送.
+    # Confirm button: bottom of panel, short text containing 传送 or locale keyword.
     for it in sorted(in_panel, key=lambda i: -_item_score(i)):
         txt = ua.normalize_target(_item_text(it))
         cx, cy = center(it)
-        if cy >= 900 * scale and ("传送" in txt or txt in {"确定", "确认"}) and len(txt) <= 8:
+        if (cy >= 900 * scale
+                and ("传送" in txt or txt in CONFIRM_TEXTS)
+                and len(txt) <= 8):
             # Avoid the long description lines (they are wide and high up anyway).
             panel["confirm"] = _item_dict(it)
             break

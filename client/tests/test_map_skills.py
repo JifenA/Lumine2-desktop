@@ -335,7 +335,7 @@ class MapTravelTests(unittest.TestCase):
     def test_far_target_zooms_pans_clicks_and_verifies(self):
         game, remote, runtime = self._nlz_game()
         result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
-                                                      "max_drags": 30}, "ui_call"))
+                                                      "max_drags": 30}, "intent"))
         self.assertTrue(result.ok, result.summary)
         self.assertIn("已传送到 七天神像-冰", result.summary)
         self.assertIn("位置校验通过", result.summary)
@@ -366,7 +366,7 @@ class MapTravelTests(unittest.TestCase):
         game.panel_content = panel("七天神像-风", "蒙德苍风高地",
                                    confirm_point=(500, 300), close_point=(600, 26))
         result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
-                                                      "max_drags": 30}, "ui_call"))
+                                                      "max_drags": 30}, "intent"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "panel_mismatch")
         self.assertNotIn((500, 300), game.clicks)  # no 传送 click
@@ -375,7 +375,7 @@ class MapTravelTests(unittest.TestCase):
 
     def test_unknown_target_reports_point_table_error(self):
         game, remote, runtime = self._nlz_game()
-        result = runtime.run(SkillCall("map.travel", {"target": "不存在的城镇XYZ"}, "ui_call"))
+        result = runtime.run(SkillCall("map.travel", {"target": "不存在的城镇XYZ"}, "intent"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "target_not_in_map_points")
         # never touched the game
@@ -397,7 +397,7 @@ class MapTravelTests(unittest.TestCase):
         game, remote, runtime = make_map_runtime(self, "main", dry_run=True)
         game.pin_world = (7842.39, 7607.96)
         result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue"},
-                                       "ui_call"))
+                                       "intent"))
         self.assertTrue(result.ok)
         self.assertIn("演练", result.summary)
         self.assertTrue(result.data["dry_run"])
@@ -410,7 +410,7 @@ class MapTravelTests(unittest.TestCase):
     def test_plan_failure_reports_map_locate_failed(self):
         game, remote, runtime = self._nlz_game(remote_kwargs={"fail_plan": True})
         result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue"},
-                                       "ui_call"))
+                                       "intent"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "map_locate_failed")
         self.assertGreaterEqual(remote.plan_calls, 2)
@@ -421,7 +421,7 @@ class MapTravelTests(unittest.TestCase):
         remote = FakeRemote(game)  # lacks map_plan_route/map_points/map_position
         runtime = UiSkillRuntime(game, remote, logger=lambda *a, **k: None,
                                  sleep=clock.sleep, clock=clock.monotonic)
-        result = runtime.run(SkillCall("map.travel", {"target": "凝露镇"}, "ui_call"))
+        result = runtime.run(SkillCall("map.travel", {"target": "凝露镇"}, "intent"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "unsupported_capability")
         self.assertEqual(game.keys, [])
@@ -445,7 +445,7 @@ class DarkRegionTravelTests(unittest.TestCase):
     def test_dark_region_navigates_by_hint_and_succeeds_when_pin_clickable(self):
         game, remote, runtime = self._make(pin_clickable=True)
         result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
-                                                      "max_drags": 36}, "ui_call"))
+                                                      "max_drags": 36}, "intent"))
         self.assertTrue(result.ok, result.summary)
         self.assertTrue(result.data["verified"])
         self.assertTrue(any(step.get("via") == "hint" for step in result.data["steps"]
@@ -455,7 +455,7 @@ class DarkRegionTravelTests(unittest.TestCase):
     def test_dark_region_without_pin_reports_unexplored(self):
         game, remote, runtime = self._make(pin_clickable=False)
         result = runtime.run(SkillCall("map.travel", {"target": "凝露镇", "kind": "statue",
-                                                      "max_drags": 36}, "ui_call"))
+                                                      "max_drags": 36}, "intent"))
         self.assertFalse(result.ok)
         self.assertEqual(result.error, "target_region_unexplored")
         self.assertIn("未解锁", result.summary)
