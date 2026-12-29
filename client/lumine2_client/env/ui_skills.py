@@ -29,7 +29,9 @@ CATEGORY_LABELS = {
 CLOSE_TEMPLATE_PREFERENCE = ("page_close_white", "map_close_button", "close_x")
 CANCEL_TEMPLATE_PREFERENCE = ("btn_black_cancel", "btn_white_cancel", "page_close_white")
 GENERIC_TARGET_WORDS = {"传送锚点", "锚点", "七天神像", "神像", "秘境", "征讨领域", "传送点", "传送"}
-TOOL_CATALOG = ("ui.observe", "ui.return_main", "map.teleport", "bag.scan", "bag.count", "bag.find")
+TOOL_CATALOG = ("ui.observe", "ui.return_main", "map.teleport", "map.travel", "map.position",
+                "bag.scan", "bag.count", "bag.find")
+MAP_VERIFY_RADIUS_DEFAULT = 200.0
 
 
 @dataclass
@@ -367,6 +369,61 @@ class UiSkillRuntime:
         self.actions.append({"type": "scroll", "notches": value})
         return result
 
+    def drag(self, start, end, frame_size=None, *, steps: int = 18, duration: float = 0.32,
+             hold_before: float = 0.06, hold_after: float = 0.14, button: str = "left"):
+        """Press, move smoothly to ``end`` and release (used for map panning)."""
+        self._require_focus()
+        self._check_stop()
+        if frame_size is None:
+            frame_size = self.last_frame_size
+        size = (int(frame_size[0]), int(frame_size[1]))
+        start_point = [int(round(start[0])), int(round(start[1]))]
+        end_point = [int(round(end[0])), int(round(end[1]))]
+        if self.dry_run:
+            record = {"dry_run": True, "from": start_point, "to": end_point, "frame_size": list(size)}
+            self.actions.append({"type": "drag", **record})
+            return record
+        hook = getattr(self.game, "ui_drag", None)
+        if callable(hook):
+            try:
+                result = hook((start_point[0], start_point[1]), (end_point[0], end_point[1]), size)
+            except Exception as exc:
+                raise SkillError("input_failed", f"拖拽失败: {exc}") from exc
+            if result is None:
+                result = {}
+        else:
+            rect = self._client_rect()
+            if rect is None:
+                raise SkillError("input_failed", "无法确定游戏窗口客户区，无法拖拽地图")
+            from lumine2_client.env import windows_input as inputs
+            from lumine2_client.env.ui_targeting import frame_point_to_screen
+
+            x0, y0 = frame_point_to_screen(start_point, rect, size)
+            x1, y1 = frame_point_to_screen(end_point, rect, size)
+            if not inputs.set_cursor_pos(x0, y0):
+                raise SkillError("input_failed", "无法移动光标到拖拽起点")
+            self.wait(hold_before)
+            if not inputs.set_mouse_button(button, True):
+                raise SkillError("input_failed", "鼠标左键按下失败")
+            try:
+                count = max(2, int(steps))
+                for index in range(1, count + 1):
+                    ratio = index / count
+                    # ease-out: fast start, gentle end (avoids map inertia on release)
+                    eased = 1.0 - (1.0 - ratio) ** 2
+                    px = int(round(x0 + (x1 - x0) * eased))
+                    py = int(round(y0 + (y1 - y0) * eased))
+                    inputs.set_cursor_pos(px, py)
+                    self.wait(max(0.004, float(duration) / count))
+                self.wait(hold_after)
+            finally:
+                inputs.set_mouse_button(button, False)
+            result = {"screen_from": [int(x0), int(y0)], "screen_to": [int(x1), int(y1)]}
+        self.actions.append({"type": "drag", "from": start_point, "to": end_point,
+                             "frame_size": list(size),
+                             "skipped": bool(isinstance(result, dict) and result.get("skipped"))})
+        return result
+
     def wait_stable(self, *, timeout: float = 1.5, diff_threshold: float = 0.02,
                     interval: float = 0.15, first_delay: float = 0.0, after_frame_id=None):
         """Capture frames until two consecutive ones are nearly identical."""
@@ -662,6 +719,67 @@ class UiSkillRuntime:
 
         return run_bag_skill(self, "bag.find", args)
 
+    # ── map.position / map.travel (stage 3 M0/M1) ────────────────────────
+
+    def _skill_map_position(self, args: dict) -> SkillResult:
+        from lumine2_client.env.map_skills import run_map_skill
+
+        return run_map_skill(self, "map.position", args)
+
+    def _skill_map_travel(self, args: dict) -> SkillResult:
+        from lumine2_client.env.map_skills import run_map_skill
+
+        return run_map_skill(self, "map.travel", args)
+
+    def _maps_positioning_ready(self) -> bool:
+        remote = self.remote
+        if remote is None or not hasattr(remote, "map_position"):
+            return False
+        health_fn = getattr(remote, "health", None)
+        if callable(health_fn):
+            try:
+                health = health_fn()
+            except Exception:  # noqa: BLE001 - capability probe is best effort
+                health = None
+            if isinstance(health, dict) and health.get("capabilities") is not None:
+                have = {str(cap) for cap in (health.get("capabilities") or [])}
+                if "map.position" not in have or "map.points" not in have:
+                    return False
+        return True
+
+    def _travel_fallback_ready(self) -> bool:
+        from lumine2_client.env.map_skills import map_travel_supported
+
+        return map_travel_supported(self)
+
+    def _try_map_travel_fallback(self, args, target, region, tool, steps):
+        if self.dry_run or not self._travel_fallback_ready():
+            return None
+        from lumine2_client.env.map_skills import run_map_skill
+
+        fallback_args = dict(args or {})
+        fallback_args["target"] = target
+        if region:
+            fallback_args["region"] = region
+        return run_map_skill(self, "map.travel", fallback_args, steps=steps,
+                             fallback_from="target_not_found_in_view")
+
+    def _verify_teleport_landing(self, target, region, crumb, steps):
+        """M0 teleport verification: minimap fix + nearest teleport point sanity check."""
+        if self.dry_run or not self._maps_positioning_ready():
+            return None
+        from lumine2_client.env.map_skills import _verify_landing
+
+        info = _verify_landing(self, anchor=None, radius=MAP_VERIFY_RADIUS_DEFAULT,
+                               steps=steps, timeout=5.0)
+        if info.get("verified") and info.get("nearest") and crumb:
+            top = info["nearest"][0]
+            fields = [str(top.get("country") or "")] + [str(area) for area in (top.get("areas") or [])]
+            if fields and not any(breadcrumb_matches(field, None, crumb)[0] for field in fields if field):
+                info["verified"] = False
+                info["reason"] = "nearest_landmark_mismatch"
+        return info
+
     # ── map.teleport (v1: pins visible in the current map view) ───────────
 
     def _wait_for_markers(self, frame, classes, *, panel_open=False, timeout: float = 3.5,
@@ -873,6 +991,9 @@ class UiSkillRuntime:
                                     for tx, ty in tried)]
             if not remaining:
                 if attempts == 0:
+                    fallback = self._try_map_travel_fallback(args, target, region, tool, steps)
+                    if fallback is not None:
+                        return fallback
                     return SkillResult(False, tool,
                                        f"当前地图视野内没有找到「{target}」对应的候选传送点",
                                        error="target_not_found_in_view",
@@ -987,11 +1108,30 @@ class UiSkillRuntime:
                 except SkillError:
                     pass
                 label = crumb or title or target
-                return SkillResult(True, tool, f"已传送到 {label}",
+                verify = None
+                try:
+                    verify = self._verify_teleport_landing(target, region, crumb, steps)
+                except SkillError:
+                    verify = None
+                summary_text = f"已传送到 {label}"
+                verify_data = {}
+                if verify is not None:
+                    verify_data = {
+                        "verified": verify.get("verified"),
+                        "position": verify.get("position"),
+                        "distance": verify.get("distance"),
+                        "verify_reason": verify.get("reason"),
+                    }
+                    if verify.get("verified"):
+                        summary_text += "；位置校验通过"
+                    else:
+                        summary_text += f"；位置校验未通过（{verify.get('reason')}）"
+                return SkillResult(True, tool, summary_text,
                                    data={"target": target, "region": region,
                                          "title": title or None, "breadcrumb": crumb or None,
                                          "marker": step["marker"], "attempts": attempts,
-                                         "final_category": final_category, "steps": steps})
+                                         "final_category": final_category,
+                                         **verify_data, "steps": steps})
             step["matched"] = False
             close_step = self._close_panel(frame2, frame2_size, panel)
             steps.append({"candidate": attempts, **close_step})
@@ -1001,6 +1141,9 @@ class UiSkillRuntime:
             else:
                 self.wait(0.4)
 
+        fallback = self._try_map_travel_fallback(args, target, region, tool, steps)
+        if fallback is not None:
+            return fallback
         return SkillResult(False, tool,
                            f"在当前地图视野的 {attempts} 个候选中未找到与「{target}」匹配的传送点",
                            error="target_not_found_in_view",

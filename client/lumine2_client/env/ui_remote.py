@@ -17,6 +17,7 @@ UI_URL_ENV = "LUMINE_UI_URL"
 _DISABLED_VALUES = {"0", "false", "off", "no"}
 TOOL_CAPABILITIES = ("ui.observe", "map.markers", "ui.click_template")
 BAG_CAPABILITIES = ("bag.scan_frame", "bag.meta")
+MAP_CAPABILITIES = ("map.position", "map.points", "map.plan_route")
 
 
 def remote_ui_service_url(environ=None):
@@ -185,6 +186,64 @@ class RemoteUiClient:
         data = self._post("/bag/meta", {"names": clean}, timeout)
         if not isinstance(data.get("items"), list):
             raise RuntimeError("UI service returned an unexpected bag meta payload")
+        return data
+
+    def map_position(self, frame, *, previous=None, timeout=None) -> dict:
+        """POST /map/position: locate the player through the minimap (SIFT)."""
+        payload = {"image": self.encode_frame(frame)}
+        if isinstance(previous, dict) and previous.get("x") is not None and previous.get("y") is not None:
+            payload["previous"] = {"x": float(previous["x"]), "y": float(previous["y"])}
+        data = self._post("/map/position", payload, timeout)
+        position = data.get("position")
+        if position is not None and not isinstance(position, dict):
+            raise RuntimeError("UI service returned an unexpected map position payload")
+        return data
+
+    def map_points(self, *, query=None, kind=None, region=None, country=None,
+                   near=None, radius=None, limit=None, timeout=None) -> dict:
+        """POST /map/points: teleport point lookup by name/region or nearest to (x, y)."""
+        payload: dict = {}
+        if query is not None:
+            payload["query"] = str(query)
+        if kind is not None:
+            payload["kind"] = [str(item) for item in kind] if isinstance(kind, (list, tuple)) else str(kind)
+        if region is not None:
+            payload["region"] = str(region)
+        if country is not None:
+            payload["country"] = str(country)
+        if near is not None:
+            payload["near"] = [float(near[0]), float(near[1])]
+        if radius is not None:
+            payload["radius"] = float(radius)
+        if limit is not None:
+            payload["limit"] = int(limit)
+        data = self._post("/map/points", payload, timeout)
+        if not isinstance(data.get("points"), list):
+            raise RuntimeError("UI service returned an unexpected map points payload")
+        return data
+
+    def map_plan_route(self, frame, target, *, max_drag=None, hint=None, timeout=None) -> dict:
+        """POST /map/plan_route: locate the big map and plan the next click/drag.
+
+        ``hint`` = {"center_image": [ix, iy], "scale": s} is the client's
+        dead-reckoning view used by the sidecar when SIFT cannot locate the
+        frame (dark/unexplored map regions).
+        """
+        if not isinstance(target, dict) or target.get("x") is None or target.get("y") is None:
+            raise ValueError("map_plan_route requires target with x and y")
+        payload = {"image": self.encode_frame(frame),
+                   "target": {"x": float(target["x"]), "y": float(target["y"])}}
+        if target.get("name"):
+            payload["target"]["name"] = str(target["name"])
+        if max_drag is not None:
+            payload["max_drag"] = float(max_drag)
+        if isinstance(hint, dict) and hint.get("center_image") is not None and hint.get("scale") is not None:
+            payload["hint"] = {"center_image": [float(hint["center_image"][0]),
+                                                float(hint["center_image"][1])],
+                               "scale": float(hint["scale"])}
+        data = self._post("/map/plan_route", payload, timeout)
+        if "located" not in data:
+            raise RuntimeError("UI service returned an unexpected plan_route payload")
         return data
 
     def health(self, timeout: float = 3.0) -> dict:

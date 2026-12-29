@@ -227,3 +227,59 @@ POST /map/position  {"image": b64} ->
 - **许可**：BetterGI 地图资源/模型同样不在 git 且受其原始条款约束；`Assets/Map` 可能较大，建议只放 `LUMINE_UI_MAP_DIR` 不入库；公开分发前按第 7.3 节评估替换。
 - **安全**：高影响操作（传送、分解、购买、消耗货币）必须有明确用户意图与确认；未知状态一律中止而不是猜测。
 - **性能与显存**：SIFT/特征匹配与 YOLO 在 CPU 上跑，避免与 8000 推理服务争显存；所有在线接口设超时与降级返回。
+
+## 11. 实现状态
+
+### 11.1 M0 已实现：地图瓦片导入 + 小地图/大地图定位 + `/map/position` + 传送后校验（2026-12-29）
+
+**资产导入 `tools/import_bettergi_map_assets.py`**（产物写入 git 忽略的 `server/sash/ui_assets/map/`）：
+
+- 来源：BetterGI release 包（0.67.2）的 `Assets/Map/Teyvat/Teyvat_0_256.png`、`Teyvat_0_2048_SIFT.kp.bin/.mat.png`；传送点表取 `--tp-json` 指定的更新版 BetterGI 源码 `GameTask/AutoTrackPath/Assets/tp.json`（release 包内的 tp.json 较旧，缺少至冬/凝露镇等条目）。
+- `--src` 支持 release 根目录、`Assets` 目录或 `.7z/.zip`；`--verify` 导入后校验 md5/特征；`--check [--verify]` 复核现有目录。
+- 产物：`teyvat_0_256.png`（5632×4864）、`teyvat_512_features.npz`（在 2 倍放大 256 图上算的 277,467 个 SIFT 特征，坐标存回 256 像素）、`teyvat_2048_features.npz`（BetterGI 2048 尺度 730,553 个关键点按 512px 块响应 Top-250 抽稀为 291,897 个，坐标换到 256 像素）、`map_points.json`（851 个点位：`Goddess` 64、`TeleportWaypoint` 682、各类秘境等，`x=position[2]`、`y=position[0]`，含 `tran_x/tran_y` 落地坐标与 `country/areas`）、`manifest.json`（坐标参数、特征数、点位统计、各文件 md5/sha256）。
+- 坐标：`image256 = (4096, 3072) - (X, Y) / 4`。
+
+**服务端 `server/sash/map_locator.py`**（`LUMINE_UI_MAP_DIR` 可覆盖目录，按 manifest mtime 缓存）：
+
+- `locate_minimap(frame)`：裁剪 1920×1080 参考下 `(62,19,212,212)` 的小地图（按帧宽缩放），SIFT + BF/FLANN 匹配 2048 特征（有 `previous` 时先在上一位置 ±900px 邻域做 nearby 匹配，再全局匹配），RANSAC 单应，校验缩放/长宽比/正交性；全局 ≥12、邻域 ≥8 内点。返回 `x, y, image, inliers, confidence, scale, mode, ms`。
+- `locate_big_map(frame)`：整帧灰度缩 1/4 后 SIFT 匹配 512 特征，RANSAC 后要求可见地图为轴对齐矩形（角度/长宽比校验）且 ≥10 内点（允许未探索星图只露出一小块时部分匹配）；返回 `BigMapView`（`center_image/center_world/scale/rect_image/inliers`）。
+- `find_points(query, kind, region, country, limit)` / `near_points(x, y, radius, kind, limit)`：按名称/区域/国家打分（完全相同 1.0、区域 0.98、国家 0.9、互含 0.92+、形近 SequenceMatcher），`kind` 支持 `statue/waypoint/domain/meeting` 与 `Goddess/TeleportWaypoint/...` 及中文别名；近邻按点位坐标与落地坐标的较小距离排序。无资产时抛 `MapAssetsMissing`，sidecar 返回 503 且不影响阶段一/二接口。
+
+**服务端 `server/sash/ui_service.py`**：`SERVICE_VERSION=5`，能力新增 `map.position`、`map.points`、`map.plan_route`，`/health.map` 报告资产可用性/特征数/点位数；新增 `POST /map/position`、`POST /map/points`、`POST /map/plan_route`（参数校验 400）。
+
+**客户端**：`ui_remote.py` 增 `map_position/map_points/map_plan_route` 与 `MAP_CAPABILITIES`；新增 `map_skills.py` 的 `map.position`（主界面小地图定位，失败重试一次，附最近传送点）；`ui_skills.py` 注册 `map.position`/`map.travel`，`map.teleport` 成功后若 sidecar 具备地图能力则调用 `_verify_teleport_landing`（`/map/position` + 附近点位与面板面包屑/地区交叉校验），结果写入 `verified/position/distance/verify_reason` 并在 summary 追加“位置校验通过/未通过（原因）”；sidecar 无地图能力时保持阶段一旧返回（无 `verified` 字段）。
+
+**测试**：`server/tests/test_map_locator.py` 17 tests（真实大地图帧（蒙德全景）SIFT 定位中心 `(-876.0, 2277.6)`、scale≈0.26 并把苍风高地/风起地/星落湖三座神像投影到实测锚点像素（±6px）；真实主界面帧小地图全局/previous 邻域定位到望舒客栈附近 `(341.4, 548.4)`；点位检索/类别/区域过滤/近邻/资产缺失降级 503 与 `/health`）；`client/tests/test_map_skills.py` 的 `MapPositionTests` 与 `TeleportIntegrationTests`。全量：server UI 测试（9 个旧文件 48 + 新增 31）与 client 213 tests OK（skipped=3）。
+
+### 11.2 M1 已实现：缩放/拖拽寻址 + `map.travel` + `map.teleport` 回退（2026-12-29）
+
+**服务端 `server/sash/map_route.py`**：无状态 `plan_route(frame, target, max_drag, hint)`：
+
+- 先 SIFT 定位当前大地图视野；失败时接受客户端 `hint = {"center_image":[ix,iy], "scale": img256_px_per_screen_px}` 做航位推算（拖动未知/星图迷雾区域时 SIFT 可能只剩极少特征而失败，纯拖拽向量可推算视野）。
+- 目标投影到屏幕：`in_view` 按点击安全区（1920 参考 `(360,120)-(1560,960)`，避开左上通知、顶栏、右侧面板、底部控件）；`action = click | drag`，`drag.from/to` 以屏幕中心对称布置并夹在拖拽安全区 `(150,110)-(1750,985)` 内、单次 ≤450px（可被 `max_drag` 覆盖）；同时返回 `view/screen/screen_offset/centered`。
+- `/map/plan_route` 端点额外附带 `big_map`（阶段一 `big_map_info` 的 `zoom_ratio`，仅信息性）。
+
+**客户端 `env/map_skills.py` 的 `map.travel(target, kind/classes, region/x/y, ...)`**：
+
+1. 用 `/map/points` 解析目标（地区名/锚点名/`x,y` 坐标，未知 → `target_not_in_map_points`，不输入任何按键）；`dry_run` 直接返回演练结果。
+2. 自动打开大地图（已在主界面按 M；在背包/菜单等先复用阶段一关闭覆盖层）；若面板打开先关闭。
+3. 闭环滚轮缩放到 `travel_ratio`（默认 0.90；真机滑杆上限约 0.86），每步重读 `/ui/observe.map.zoom_ratio`，探测滚动方向/每格增量与滑杆极限。
+4. 平移循环（≤`max_drags` 默认 18）：每轮 `/map/plan_route` 定位视野 → 目标偏差在 `CENTER_TOLERANCE`(170,130) 内则进入下一步，否则按 `drag` 拖拽（缓出 18 步 + 释放前停顿防惯性）；`hint_state` 记录 SIFT 定位的 `center_image/scale`，拖拽后按 `PAN_EFFICIENCY=0.81 × 屏移量 × scale` 更新，缩放后按 `scale_per_ratio × zoom_ratio` 重估 `scale`，供下轮 SIFT 失败时使用。`map_locate_failed` 前重试采样 3 次。
+5. 闭环缩放回 `click_ratio`（默认 0.33，锚点图标只在放大到一定等级后渲染）。
+6. 细微调：在点击缩放下按 `FINE_TOLERANCE`(36,32)px 再微拖至多 4 次，然后点击锚点；面板 OCR 未弹出时可重试点击一次。
+7. 面板校验：`/ui/observe` 的 `panel.title/breadcrumb` 与目标点位名称/区域/国家比对（复用 `breadcrumb_matches`/`name_matches`）；不符则点关闭 X 并返回 `panel_mismatch`（绝不点传送）。
+8. 确认传送：点 OCR 的「传送」或模板 `go_teleport`，轮询直到离开大地图（`LEAVE_MAP_TIMEOUT=12s`）。
+9. 落地校验：`/map/position` 小地图 SIFT 定位（`VERIFY_TIMEOUT=9s`），与锚点 `tran_x/tran_y` 距离 ≤ `verify_radius`(200) 记为 `verified:true`；结果与最近点位写入 `data`；面板/点击/校验步骤全部记录在 `data.steps` 供调试。
+10. 失败错误码：`target_not_in_map_points`、`map_locate_failed`、`target_not_clickable`、`panel_missing`、`panel_mismatch`、`confirm_button_missing`、`teleport_timeout`、`target_region_unexplored`（按推算到达后点击未弹出面板：目标区域尚未解锁/星图迷雾，提示先到游戏内解锁）、`map_lost`、`unsupported_capability`。未确认（未误传）路径均关闭面板/停留大地图，不点确认。
+
+**`map.teleport` 回退**：阶段一视野内匹配不到候选或所有候选面板均不匹配时，若 sidecar 具备 `map.position/map.points/map.plan_route` 且非 dry-run，调用 `map.travel`（`fallback_from="target_not_found_in_view"`，`data` 与 `tool` 保持 `map.teleport`）；无地图能力时行为与阶段一完全一致。
+
+**测试**：`server/tests/test_map_route.py` 14 tests（远端计划点击/拖拽/居中容差、hint 回退与非法 hint 忽略、无法定位、`/map/points` 与 `/map/plan_route` 端点校验/503、`/map/position` 空帧返回 null、`/health` 能力）；`client/tests/test_map_skills.py` 14 tests（`map.travel` 远目标缩放拖拽点击校验全流程、面板不符不确认、未知目标零输入、显式坐标、dry-run、计划失败重试、缺能力、星图迷雾区域靠 hint 到达并成功/目标未解锁干净失败、`map.teleport` 回退与视野内流程的 `verified`）。
+
+**远程实测（klvf-16，1920×1080，2026-12-29 23:02–23:03）**：
+
+- 起点为主界面枫丹廷（`/map/position` 给出 `(4497.2, 3635.5)`，12 内点，距最近传送锚点 12.7；小地图定位误差在 1 个锚点半径内）。
+- 运行**阶段一遗留的“凝露镇需求”prompt 测试**：`"传送到凝露镇的七天神像"` → 客户端意图路由 `map.teleport{target:"凝露镇", kind:"statue"}` → 视野内无匹配 → 回退 `map.travel`：在 tp.json 解析到 `七天神像-冰（至冬·古兽冰原·凝露镇，x=7842.39, y=7607.96）`；M 开图 → 缩放 0.345→0.86（上限）→ 平移 6 次拖拽（前 3 次 SIFT、穿越星图迷雾后 2 次靠客户端 hint 航位推算、接近目标后 SIFT 重新定位）→ 缩放到 0.32 → 4 次微调 → 点击锚点（SIFT 定位，偏差 29.8/34.1px，达微调上限仍可点击）→ 面板 OCR「七天神像-冰 / 至冬凝露镇」匹配 → OCR 点「传送」(1692,1007) → 落地校验 `(7839.8, 7592.6)`，距落点 **1.0**，15 内点，`verified=true`；结束于主界面，总耗时 **46.57s**（< 240s 技能超时）。证据：`.workbuddy/wiki_icons/map/m6/prompt_nlz/run3/`（不入库）。
+- 复现：本地 `start_services.ps1` 起 8010 sidecar（`/health.version=5`、`map.loaded=true`），同步 `client/lumine2_client/env/{map_skills,ui_remote,ui_skills,ui_intent}.py` 到远程 `D:/Lumine2/client/lumine2_client/env/`，`map_args.json` 设 `{"mode":"prompt","prompt":"传送到凝露镇的七天神像","skill_timeout":240}`，远程以计划任务运行 `map_probe.py`（即 `.workbuddy/wiki_icons/map/remote/map_skill_probe.py`）。
+
+**已知限制**：只覆盖提瓦特表层地图（不含层岩巨渊/渊下宫等多层地图）；`travel_ratio` 上限定在滑杆可达范围附近，不同分辨率需重标定点击/拖拽安全区像素比例（已按 1920 基准缩放）；星图迷雾区域无 SIFT 特征，长距离拖动完全依赖 `PAN_EFFICIENCY=0.81` 的航位推算，误差过大时会在放大后微调失败（`target_not_clickable`）或点空（`panel_missing`），不会误传；目标区域未在游戏内解锁时返回 `target_region_unexplored`；单次 `map.travel` 通常 30–60s，默认技能超时 120s；`/map/position` 初次调用偶尔空帧失败，调用方需重试一次（`map.position` 技能已内置）。

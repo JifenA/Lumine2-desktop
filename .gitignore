@@ -55,6 +55,7 @@ desktop/gen/schemas/
 .workbuddy/step0/
 .workbuddy/ui_click/
 .workbuddy/wiki_icons/
+.workbuddy/map_proto/
 *.miora
 
 # BetterGI 模板/模型导入产物（本地从 BetterGI 仓库/发布包导入，见 tools/import_bettergi_*.py）

@@ -276,7 +276,7 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 
 **回滚**：删除或设置 `LUMINE_UI_TOOLS=0` 即完全回到旧模式（`<ui_click>/<ui_look>` + `/ui/locate`）；无需改动代码或提示词。旧版 sidecar 缺少新接口时客户端会自动打印 `[ui_tools] disabled: sidecar lacks ...` 并降级，不会中断运行。
 
-**当前限制**：`map.teleport` 只处理当前地图视野内的锚点（阶段三再补缩放/拖拽寻址）；右侧面板 OCR 单次约 2–7s，默认技能超时 120s（阶段二背包低置信校验路径实测约 72s，故由 90s 上调）、单次 sidecar 请求 45s；候选按离屏幕中心距离排序且默认只核对前 8 个（`args.max_candidates` 可调，上限 24），排在后面的可见锚点可能被漏掉；玩家正站在目标锚点上时蓝色位置箭头会遮住该锚点图标导致找不到；模板素材仅本地导入、不入库。
+**当前限制**：`map.teleport` 优先处理当前地图视野内的锚点，视野内找不到或候选不匹配时，若 sidecar 支持地图能力会自动改走 `map.travel`（缩放/拖拽寻址，见 F.3）；右侧面板 OCR 单次约 2–7s，默认技能超时 120s（阶段二背包低置信校验路径实测约 72s，故由 90s 上调）、单次 sidecar 请求 45s；候选按离屏幕中心距离排序且默认只核对前 8 个（`args.max_candidates` 可调，上限 24），排在后面的可见锚点可能被漏掉；玩家正站在目标锚点上时蓝色位置箭头会遮住该锚点图标导致找不到；模板素材仅本地导入、不入库。
 
 ### F.1 阶段二模型资源（`onnxruntime`，可选）
 
@@ -314,3 +314,40 @@ server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check 
 **回滚/降级**：`LUMINE_UI_TOOLS=0` 或 `LUMINE_UI_DRY_RUN=1`（零输入演练）；模型缺失时 `/bag/*` 返回 503、客户端技能得到明确错误；`bag.scan`/`count`/`find` 失败均返回结构化 `error` 与 `next_hints`，不会崩溃或误注入。
 
 **当前限制（M5 实测后更新）**：klvf-16 实测 `bag.scan` 材料页 26 行 / 206 格约 39–44s（12 屏 × 约 2.3s 扫描 + 每屏 0.65s 等待 + 滚动）；带低置信详情校验的 `bag.count` 最长约 72s（先扫全页，再回顶/下滚到目标屏点击 OCR），需在默认 120s 技能超时内；`scroll_notches` 与滚轮标定相关（当前版本 1080p 下 1 格 ≈ 18px），改分辨率/滚轮设置后需重新标定；只被单屏看到的格子（如最后一屏新增行）无多屏投票冗余，数量仍可能误读；`max_screens` 默认 16 可覆盖约 40 行（~320 件），更多物品的页需调大；单次只扫一个页签，跨页物品需多次调用；武器/圣遗物页无堆叠数字会返回 `count_unreadable`；`mode=grid` 备选仅实验（约 30/40）；`/bag/scan_frame` 的 `mode=wiki` 未实现；背包详情校验依赖全屏 OCR（`want=["state","texts"]`），仅在低置信格或 `click=true` 时触发。
+
+### F.3 阶段三地图定位与寻址（`map.position` / `map.travel` / 传送后校验）
+
+阶段三 M0/M1 接入 BetterGI 地图资产（大世界地图 + SIFT 特征 + 传送点表），让客户端能回答“我在哪”、自动缩放/拖拽大地图去当前视野外的锚点，并在传送后校验落点。地图资产不入库，需先导入到 `server/sash/ui_assets/map/`（或用 `LUMINE_UI_MAP_DIR` 指向本地目录）；**资产缺失时 `/map/*` 返回 503、`/health.map.loaded=false`，阶段一/二功能不受影响**（`map.teleport` 的 post-verify 与 `map.travel` 自动跳过/报 `unsupported_capability`）。
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LUMINE_UI_MAP_DIR` | `server/sash/ui_assets/map` | 地图资产目录（`manifest.json`、`teyvat_0_256.png`、`teyvat_512_features.npz`（大地图 SIFT）、`teyvat_2048_features.npz`（小地图 SIFT）、`map_points.json`）；修改 manifest 后按 mtime 自动重载 |
+
+**导入方式**（在仓库根目录）：
+
+```powershell
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_map_assets.py --src "F:\...\BetterGI.7z" --tp-json "F:\github\better-genshin-impact\BetterGenshinImpact\GameTask\AutoTrackPath\Assets\tp.json" --verify
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_map_assets.py --check --verify
+```
+
+`--src` 支持 BetterGI 解压目录、`Assets` 目录或 release `.7z`（需 7z）；`--tp-json` 可覆盖包内较旧的传送点表（release 0.67.2 的 tp.json 不含至冬/凝露镇，需用 BetterGI 源码里的新版表，当前 851 点）。导入产物约 80 MB（`manifest.json` 记录 md5/sha256 与特征/点位统计）。
+
+**服务端接口（sidecar v5，`/health.capabilities` 新增 `map.position` / `map.points` / `map.plan_route`）**：
+
+| 接口 | 请求 | 返回 |
+| --- | --- | --- |
+| `POST /map/position` | `{"image": b64, "previous"?: {"x","y"}}` | `{"ok":true, "position": {"x","y","image","inliers","confidence","scale","mode","ms"} \| null}`；从主界面左上角小地图 SIFT 匹配 2048 特征定位；有 `previous` 时先做邻域匹配；非主界面/匹配不足返回 `null` |
+| `POST /map/points` | `{"query"?, "kind"?, "region"?, "country"?, "near":[x,y]?, "radius"?, "limit"?}` | `{"ok":true,"count":n,"points":[{id,type,name,country,areas,x,y,tran_x,tran_y,height,score?,matched_field?,distance?}]}`；`kind` 支持 `statue/waypoint/domain/meeting` 或 `Goddess/TeleportWaypoint/...` 及中文“七天神像/锚点/秘境”；`near` 按点位与落地坐标的较小距离筛选 |
+| `POST /map/plan_route` | `{"image": b64, "target":{"x","y","name"?}, "max_drag"?, "hint"?:{"center_image":[ix,iy],"scale"}}` | `{"located":bool,"located_via":"sift"\|"hint","view":{center_world,center_image,scale,...},"screen":[sx,sy],"screen_offset":[dx,dy],"in_view":bool,"centered":bool,"action":"click"\|"drag","drag":{from,to,dx,dy,clamped}, "big_map":{...}}`；SIFT 无法定位空旷/星图迷雾视野时按 `hint` 航位推算作答；参数非法 400、资产缺失 503 |
+
+**客户端技能**（同样受 `LUMINE_UI_TOOLS=1`、`LUMINE_UI_DRY_RUN` 控制）：
+
+| 工具 | 参数 | 行为与返回 |
+| --- | --- | --- |
+| `map.position` | 无（可选 `near_radius`） | 抓主界面帧 → `/map/position`（失败等待 0.5s 重试一次）→ 返回 `当前位置：(x, y)，最近传送点：七天神像-冰（至冬·古兽冰原·凝露镇）（距离 N）`；定位失败 `error="position_not_found"`；不注入任何输入 |
+| `map.travel` | `target`（地区/锚点名或配合 `x,y`）、`kind`/`classes`（`statue`/`waypoint`/`domain`/`meeting` 等）、`region`、`max_drags`(18，上限 40)、`travel_ratio`(0.90)、`click_ratio`(0.33)、`verify_radius`(200)、`verify`(true)、`adjust_zoom`(true) | “传送到凝露镇的七天神像”：`/map/points` 解析目标（未命中 `target_not_in_map_points`，零输入）→ 打开大地图（必要时先关闭背包/菜单/面板）→ 闭环滚轮缩放到最宽视野（真机滑杆上限约 0.86）→ 循环 `/map/plan_route`：未居中则按计划拖拽（SIFT 失效时用客户端航位推算 `hint`，效率系数 0.81），居中后缩放到 0.33 让锚点图标渲染 → 在点击缩放下细调至 ~36×32px 内并点击锚点 → OCR 右侧面板并核对标题/面包屑（不符则关闭、`panel_mismatch`，不点传送）→ 点 OCR「传送」或 `go_teleport` 模板 → 等待离开大地图 → `/map/position` 校验落点与锚点 `tran_x/tran_y` 距离 ≤ `verify_radius`，把 `verified/position/distance/verify_reason` 写入结果。目标区域未解锁（星图迷雾点击无面板）→ `target_region_unexplored`。所有步骤记录在 `data.steps` |
+| `map.teleport`（增强） | 同阶段一 | 视野内锚点流程不变；成功后若 sidecar 支持地图能力，额外调用小地图定位校验落点并把 `verified/position/distance/verify_reason` 写入结果、summary 追加“位置校验通过/未通过（原因）”；视野内找不到候选或候选均不匹配时自动回退 `map.travel`（`data.fallback_from="target_not_found_in_view"`，仍以 `tool="map.teleport"` 返回）；不支持地图能力时返回结构与阶段一一致 |
+
+**实测（klvf-16，1920×1080）**：`"传送到凝露镇的七天神像"` → `map.teleport{target:"凝露镇", kind:"statue"}` → 回退 `map.travel`：从枫丹廷出发，6 次拖拽（3 次 SIFT + 2 次星图迷雾 hint + 1 次重新 SIFT 定位）、缩放到 0.32、4 次微调后点击锚点，面板「七天神像-冰 / 至冬凝露镇」匹配并传送，落地校验 `(7839.8, 7592.6)` 距落点 1.0，耗时 46.6s；同时 `/map/position` 在主界面枫丹廷给出 `(4497.2, 3635.5)`（12 内点，距最近锚点 12.7），与截图位置一致。
+
+**当前限制**：只覆盖提瓦特表层地图（不含层岩巨渊/渊下宫等多层地图与特殊传送）；星图迷雾/未探索区域无 SIFT 特征，长距离拖动依赖航位推算系数 0.81，跨屏误差过大时会在点击阶段失败（`target_not_clickable`/`panel_missing`）而不会误点传送确认；`travel_ratio` 上限受游戏滑杆限制（实测约 0.86），目标很远时需多次拖拽（默认最多 18 次，远距离可调 `max_drags` ≤ 40）；单次 `map.travel` 通常 30–60s；目标区域未在游戏内解锁时返回 `target_region_unexplored`；`/map/position` 偶发首帧为空，调用方应重试；地图资产与 `tp.json` 受 BetterGI 原始条款约束且不入库。

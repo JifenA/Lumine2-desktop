@@ -11,6 +11,9 @@ grounding + UI-state / map-marker template perception off the game PC:
     POST /bag/scan_frame    -> {"image", "page"?, "mode"?(auto|item|grid), "offset_y"?, "auto_align"?}
     POST /bag/meta          -> {"names":[...]} -> page/sort_order/aliases from item.csv
     POST /bag/recognize_icon-> {"image"} -> single icon prediction (debug/tests)
+    POST /map/position      -> {"image", "previous"?:{x,y}} -> minimap SIFT position (world x,y)
+    POST /map/points        -> {"query"?, "kind"?, "near":[x,y]?, "radius"?, "limit"?} -> teleport points
+    POST /map/plan_route    -> {"image", "target":{x,y}} -> locate big map + click/drag plan
 
 Start with::
 
@@ -33,6 +36,8 @@ from starlette.concurrency import run_in_threadpool
 from sash import bag_meta as bm
 from sash import grid_scan as gs
 from sash import item_recognizer as irec
+from sash import map_locator as mloc
+from sash import map_route as mroute
 from sash import ui_assets as ua
 from sash import ui_map as um
 from sash import ui_models as umodels
@@ -40,10 +45,11 @@ from sash import ui_state as us
 from sash.ui_perception import PerceptionEngine, decode_image
 
 SERVICE_NAME = "ui-perceive"
-SERVICE_VERSION = 4
+SERVICE_VERSION = 5
 CAPABILITIES = [
     "ui.locate", "ui.observe", "map.markers", "ui.click_template",
     "bag.scan_frame", "bag.meta", "bag.recognize_icon",
+    "map.position", "map.points", "map.plan_route",
 ]
 
 ENGINE = PerceptionEngine()
@@ -101,6 +107,7 @@ def health():
             "recognizer_mode": irec.default_mode(),
             "models_loaded": bool(models_info.get("loaded")),
         },
+        "map": mloc.map_summary(),
     }
 
 
@@ -226,6 +233,98 @@ async def ui_click_template(request: Request):
         "frame_size": [int(frame.shape[1]), int(frame.shape[0])],
     }
     return {"ok": True, "target": target, "template": spec.key, "plan": plan, "score": plan["score"]}
+
+
+@app.post("/map/points")
+async def map_points(request: Request):
+    payload = await _read_payload(request)
+    near = payload.get("near")
+    if near is not None:
+        if (not isinstance(near, (list, tuple)) or len(near) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in near)):
+            raise HTTPException(status_code=400, detail="'near' must be [x, y]")
+    radius = payload.get("radius")
+    if radius is not None and (isinstance(radius, bool) or not isinstance(radius, (int, float))):
+        raise HTTPException(status_code=400, detail="'radius' must be a number")
+    limit = payload.get("limit", 8)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise HTTPException(status_code=400, detail="'limit' must be an integer")
+    limit = max(1, min(limit, 64))
+    query = payload.get("query")
+    if query is not None and not isinstance(query, str):
+        raise HTTPException(status_code=400, detail="'query' must be a string")
+    kind = payload.get("kind")
+    if isinstance(kind, list):
+        kind = [str(item) for item in kind]
+    elif kind is not None and not isinstance(kind, str):
+        raise HTTPException(status_code=400, detail="'kind' must be a string or list")
+    region = payload.get("region")
+    country = payload.get("country")
+    if region is not None and not isinstance(region, str):
+        raise HTTPException(status_code=400, detail="'region' must be a string")
+    if country is not None and not isinstance(country, str):
+        raise HTTPException(status_code=400, detail="'country' must be a string")
+    try:
+        assets = await run_in_threadpool(mloc.load_map)
+        if near is not None:
+            points = await run_in_threadpool(
+                assets.near_points, float(near[0]), float(near[1]),
+                radius=float(radius) if radius is not None else 300.0, kind=kind, limit=limit)
+        else:
+            points = await run_in_threadpool(
+                assets.find_points, query, kind=kind, region=region, country=country, limit=limit)
+    except (RuntimeError, mloc.MapAssetsMissing) as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    return {"ok": True, "count": len(points), "points": points}
+
+
+@app.post("/map/position")
+async def map_position(request: Request):
+    payload = await _read_payload(request)
+    frame = await _read_image(payload)
+    previous = payload.get("previous")
+    if previous is not None and not isinstance(previous, dict):
+        raise HTTPException(status_code=400, detail="'previous' must be an object with x/y")
+    try:
+        assets = await run_in_threadpool(mloc.load_map)
+    except (RuntimeError, mloc.MapAssetsMissing) as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    position = await run_in_threadpool(assets.locate_minimap, frame, previous=previous)
+    return {"ok": True, "available": True, "position": position}
+
+
+@app.post("/map/plan_route")
+async def map_plan_route(request: Request):
+    payload = await _read_payload(request)
+    frame = await _read_image(payload)
+    target = payload.get("target")
+    if not isinstance(target, dict):
+        raise HTTPException(status_code=400, detail="'target' must be an object with x/y")
+    for axis in ("x", "y"):
+        value = target.get(axis)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise HTTPException(status_code=400, detail=f"'target.{axis}' must be a number")
+    max_drag = payload.get("max_drag")
+    if max_drag is not None and (isinstance(max_drag, bool) or not isinstance(max_drag, (int, float))):
+        raise HTTPException(status_code=400, detail="'max_drag' must be a number")
+    hint = payload.get("hint")
+    if hint is not None and not isinstance(hint, dict):
+        raise HTTPException(status_code=400, detail="'hint' must be an object with center_image/scale")
+    try:
+        result = await run_in_threadpool(
+            mroute.plan_route, frame, target,
+            max_drag=float(max_drag) if max_drag is not None else None,
+            hint=hint)
+    except (RuntimeError, mloc.MapAssetsMissing) as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    pack = await run_in_threadpool(ua.load_assets)
+    if pack is not None:
+        try:
+            result["big_map"] = await run_in_threadpool(us.big_map_info, frame, pack)
+        except Exception:  # noqa: BLE001 - zoom readout is informational only
+            result["big_map"] = None
+    result["ok"] = True
+    return result
 
 
 async def _bag_recognizer(mode):

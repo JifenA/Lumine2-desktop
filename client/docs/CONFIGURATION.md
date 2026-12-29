@@ -271,7 +271,7 @@ Stage 1 wires deterministic menu skills (`ui.observe`, `ui.return_main`, `map.te
 
 **Rollback**: unset or set `LUMINE_UI_TOOLS=0` to return to the legacy `<ui_click>/<ui_look>` + `/ui/locate` path. An old sidecar without the new endpoints prints `[ui_tools] disabled: sidecar lacks ...` and keeps running in legacy mode.
 
-**Limits**: `map.teleport` only handles pins visible in the current map view (zoom/drag routing is stage 3); the right-hand panel OCR takes ~2–7s per call, default skill timeout is 120s (raised from 90s because the stage-2 low-confidence bag verification path measured ~72s) and per-request sidecar timeout 45s; candidates are ordered by distance from screen centre and only the first 8 are checked by default (`args.max_candidates`, cap 24), so lower-ranked visible pins can be missed; when the player stands right on the target pin the blue position arrow hides it. Template assets are imported locally and are not committed.
+**Limits**: `map.teleport` handles pins visible in the current map view first; when no visible pin matches and the sidecar exposes the map capabilities it falls back to `map.travel` (zoom/drag routing, see F.3); the right-hand panel OCR takes ~2–7s per call, default skill timeout is 120s (raised from 90s because the stage-2 low-confidence bag verification path measured ~72s) and per-request sidecar timeout 45s; candidates are ordered by distance from screen centre and only the first 8 are checked by default (`args.max_candidates`, cap 24), so lower-ranked visible pins can be missed; when the player stands right on the target pin the blue position arrow hides it. Template assets are imported locally and are not committed.
 
 ### F.1 Stage-2 Model Assets (`onnxruntime`, optional)
 
@@ -309,3 +309,40 @@ Example startup instructions: “背包里铁块有多少” (→ `bag.count`), 
 **Rollback/degradation**: `LUMINE_UI_TOOLS=0` or `LUMINE_UI_DRY_RUN=1` (zero-input preview); missing models make `/bag/*` return 503 and the skill reports a clear error; every bag skill failure returns a structured `error` and `next_hints` instead of crashing or injecting wrong input.
 
 **Current limits (updated after M5 live tests)**: on klvf-16 the live 26-row / 206-cell materials page takes 39–44s for `bag.scan` (12 screens × ~2.3s scan + 0.65s settle + scrolling); `bag.count` with low-confidence detail verification takes up to ~72s (full scan, then scroll back to the cell's screen for click + OCR), which fits the default 120s skill timeout; `scroll_notches` depends on the wheel calibration (1 notch ≈ 18px at 1080p on this game build) and must be recalibrated if resolution or wheel settings change; cells seen on only one screen (e.g. new rows on the last screen) have no majority-vote redundancy and can still be misread; `max_screens` default 16 covers ~40 rows (~320 items), raise it for larger pages; one call scans one tab only; weapons/artifacts have no stack number → `count_unreadable`; `mode=grid` is experimental (~30/40); `/bag/scan_frame` `mode=wiki` is not implemented; detail verification uses full-frame OCR (`want=["state","texts"]`) only for low-confidence cells or `click=true`.
+
+### F.3 Stage-3 Map Localisation and Routing (`map.position` / `map.travel` / post-teleport verification)
+
+Stage-3 M0/M1 imports the BetterGI map assets (world map image + SIFT features + teleport point table) so the client can answer “where am I”, zoom/pan the big map to anchors outside the current view, and verify the landing after a teleport. Assets are not committed; import them into `server/sash/ui_assets/map/` (or point `LUMINE_UI_MAP_DIR` at a local directory). **When assets are missing, `/map/*` returns 503 and `/health.map.loaded=false`, while stage-1/2 features keep working** (post-teleport verification and `map.travel` are skipped/return `unsupported_capability`).
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `LUMINE_UI_MAP_DIR` | `server/sash/ui_assets/map` | Map asset directory (`manifest.json`, `teyvat_0_256.png`, `teyvat_512_features.npz` big-map SIFT, `teyvat_2048_features.npz` minimap SIFT, `map_points.json`); reloaded when the manifest mtime changes |
+
+**Import** (from the repo root; on Windows PowerShell):
+
+```powershell
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_map_assets.py --src "F:\...\BetterGI.7z" --tp-json "F:\github\better-genshin-impact\BetterGenshinImpact\GameTask\AutoTrackPath\Assets\tp.json" --verify
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_map_assets.py --check --verify
+```
+
+`--src` accepts an extracted BetterGI release directory, its `Assets` directory, or the release `.7z` (7-Zip needed); `--tp-json` overrides the teleport table (the 0.67.2 archive's `tp.json` lacks 至冬/凝露镇, so use a newer one from the BetterGI checkout — currently 851 points). Output is about 80 MB (`manifest.json` records md5/sha256 plus feature/point counts).
+
+**Sidecar endpoints (v5; `/health.capabilities` adds `map.position` / `map.points` / `map.plan_route`)**:
+
+| Endpoint | Request | Response |
+| --- | --- | --- |
+| `POST /map/position` | `{"image": b64, "previous"?: {"x","y"}}` | `{"ok":true, "position": {"x","y","image","inliers","confidence","scale","mode","ms"} \| null}`; SIFT matches the top-left minimap against the 2048 features (nearby search first when `previous` is given); non-main frames / too few inliers return `null` |
+| `POST /map/points` | `{"query"?, "kind"?, "region"?, "country"?, "near":[x,y]?, "radius"?, "limit"?}` | `{"ok":true,"count":n,"points":[{id,type,name,country,areas,x,y,tran_x,tran_y,height,score?,matched_field?,distance?}]}`; `kind` accepts `statue/waypoint/domain/meeting`, raw `Goddess/TeleportWaypoint/...` or Chinese aliases; `near` ranks by the smaller distance to the marker or its landing coordinate |
+| `POST /map/plan_route` | `{"image": b64, "target":{"x","y","name"?}, "max_drag"?, "hint"?:{"center_image":[ix,iy],"scale"}}` | `{"located":bool,"located_via":"sift"\|"hint","view":{center_world,center_image,scale,...},"screen":[sx,sy],"screen_offset":[dx,dy],"in_view":bool,"centered":bool,"action":"click"\|"drag","drag":{from,to,dx,dy,clamped},"big_map":{...}}`; when SIFT cannot locate a mostly unexplored/starry-fog view the `hint` dead-reckoning is used; invalid parameters 400, missing assets 503 |
+
+**Client skills** (also gated by `LUMINE_UI_TOOLS=1` / `LUMINE_UI_DRY_RUN`):
+
+| Tool | Arguments | Behaviour / result |
+| --- | --- | --- |
+| `map.position` | none (optional `near_radius`) | Captures a main-UI frame, calls `/map/position` (retries once after 0.5s), returns `当前位置：(x, y)，最近传送点：七天神像-冰（至冬·古兽冰原·凝露镇）（距离 N）`; failure → `error="position_not_found"`; injects no input |
+| `map.travel` | `target` (area/anchor name, or with `x,y`), `kind`/`classes` (`statue`/`waypoint`/`domain`/`meeting`), `region`, `max_drags`(18, cap 40), `travel_ratio`(0.90), `click_ratio`(0.33), `verify_radius`(200), `verify`(true), `adjust_zoom`(true) | E.g. “传送到凝露镇的七天神像”: resolves the target via `/map/points` (miss → `target_not_in_map_points`, no input) → opens the big map (closing bag/menu/panel overlays first) → closed-loop wheel zoom to the widest travel view (live slider max ≈ 0.86) → loops `/map/plan_route`: drags as planned until the target is centred (when SIFT fails over starry fog it sends the client dead-reckoning `hint`, pan efficiency 0.81), then zooms in to 0.33 so pins render → fine-adjusts at click zoom to ~36×32 px and clicks the anchor → OCRs the right-hand panel and checks title/breadcrumb (mismatch → closes panel, `panel_mismatch`, never clicks 传送) → clicks OCR 传送 or the `go_teleport` template → waits until the map closes → verifies the landing with `/map/position` against the anchor's `tran_x/tran_y` within `verify_radius`, returning `verified/position/distance/verify_reason`. Unexplored target region (no panel after click) → `target_region_unexplored`. Every step is recorded in `data.steps` |
+| `map.teleport` (enhanced) | same as stage 1 | The visible-pin flow is unchanged; after success, when the sidecar exposes map capabilities, it additionally verifies the landing via the minimap fix and adds `verified/position/distance/verify_reason` plus “位置校验通过/未通过（原因）” to the summary; when no visible candidate matches it falls back to `map.travel` (`data.fallback_from="target_not_found_in_view"`, result `tool` stays `map.teleport`); without map capabilities the result shape matches stage 1 |
+
+**Live result (klvf-16, 1920×1080)**: `"传送到凝露镇的七天神像"` → `map.teleport{target:"凝露镇", kind:"statue"}` → fallback `map.travel`: starting in 枫丹廷, 6 drags (3 SIFT + 2 dead-reckoning hint over starry fog + 1 SIFT re-lock), zoom to 0.32, 4 fine drags, pin click, panel「七天神像-冰 / 至冬凝露镇」matched and 传送 clicked; landing verified at `(7839.8, 7592.6)`, 1.0 unit from the anchor, 46.6s total. `/map/position` on the main-UI frame reported `(4497.2, 3635.5)` in 枫丹廷 (12 inliers, 12.7 from the nearest waypoint), matching the frame.
+
+**Current limits**: Teyvat surface map only (no Chasm/Enkanomiya underground layers or special teleports); unexplored starry-fog areas have no SIFT features, so long pans rely on the 0.81 dead-reckoning factor and a large accumulated error fails safely at click time (`target_not_clickable`/`panel_missing`) without confirming a wrong teleport; the slider caps the travel zoom ratio (~0.86 on the live build), so far targets may need many drags (default 18, raise `max_drags` up to 40); a `map.travel` usually takes 30–60s; regions not unlocked in-game end in `target_region_unexplored`; `/map/position` occasionally returns null on the very first frame and callers should retry; map assets and `tp.json` remain under BetterGI's original terms and are not committed.
