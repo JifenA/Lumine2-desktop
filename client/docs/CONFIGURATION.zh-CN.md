@@ -277,3 +277,23 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 **回滚**：删除或设置 `LUMINE_UI_TOOLS=0` 即完全回到旧模式（`<ui_click>/<ui_look>` + `/ui/locate`）；无需改动代码或提示词。旧版 sidecar 缺少新接口时客户端会自动打印 `[ui_tools] disabled: sidecar lacks ...` 并降级，不会中断运行。
 
 **当前限制**：`map.teleport` 只处理当前地图视野内的锚点（阶段三再补缩放/拖拽寻址）；右侧面板 OCR 单次约 2–7s，默认技能超时 90s、单次 sidecar 请求 45s；候选按离屏幕中心距离排序且默认只核对前 8 个（`args.max_candidates` 可调，上限 24），排在后面的可见锚点可能被漏掉；玩家正站在目标锚点上时蓝色位置箭头会遮住该锚点图标导致找不到；模板素材仅本地导入、不入库。
+
+### F.1 阶段二模型资源（`onnxruntime`，可选）
+
+阶段二接入 BetterGI release 的 `Assets/Model`（物品图标 embedding ONNX + 原型 CSV），为后续 `bag.scan`/`bag.count`/`bag.find` 做准备。模型默认从本地 `server/sash/ui_assets/models/bettergi/` 加载（不入库）；未导入时自动降级，阶段一功能不受影响。
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LUMINE_UI_MODELS_DIR` | `server/sash/ui_assets/models/bettergi` | 模型与 `manifest.json` 所在目录；指向空目录时 `/health.models.available=false`，服务仍正常 |
+| `LUMINE_ONNX_PROVIDER` | `cpu` | `cpu` / `cuda` / `dml`；请求的 provider 不可用时自动回退 `cpu`，原因记入 `/health.models.warnings`（GPU 需自行安装 `onnxruntime-gpu`，且 8000 推理服务已占显存，默认 CPU） |
+
+**导入方式**：从 BetterGI release（含 `Assets/Model`）导入并校验：
+
+```powershell
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --src "F:\...\BetterGI.7z" --verify
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check --verify
+```
+
+`--src` 支持 release 根目录、`Assets/Model` 目录或 release `.7z`（需 7z/7za）。`/health.models` 报告 `available`、`loaded`、`provider`、各识别器原型数与维度（`recognizers.item/grid/avatar`）、各文件 `md5_ok` 与 `errors`；导入脚本校验 6 个文件的 md5/sha256、ONNX 输入输出名与 CSV 行数/维度。缺失必需文件（`item.onnx`/`item.csv`）时导入返回非零并打印 release 下载提示；3 个可选模型（GridIcon 与 Avatar 的 onnx/csv）缺失只警告。
+
+**回滚**：删除 `server/sash/ui_assets/models/bettergi` 或把 `LUMINE_UI_MODELS_DIR` 指向空目录即可；阶段一接口与行为不变。

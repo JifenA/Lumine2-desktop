@@ -256,3 +256,71 @@ def bag_meta(self, names, timeout=None) -> dict
 - **滚动重复/漏格**：翻页滚动量不稳导致重算/漏算 → 首屏对齐 + 行去重 + 帧差终止；实测校准后写死参数；`bag.count` 用 sort_order 提前停止降低依赖。
 - **底部遮罩**：第 5 行数量不可读 → 技能先悬停物品区再截图；服务端不猜测，标 `count_ok:false`；汇总里注明未读到的数量而不是编造。
 - **回滚**：`LUMINE_UI_TOOLS=0` 或 `LUMINE_UI_RECOGNIZER=wiki`（不启用 ONNX）即可回退到阶段一 + wiki 图标匹配。
+
+## 8. 实现状态
+
+### 8.1 M0 已实现（2026-12-29）
+
+**新增/修改文件**
+
+| 文件 | 说明 |
+| --- | --- |
+| `tools/import_bettergi_models.py` | 模型导入/校验脚本：`--src` 接受 BetterGI release 根目录（含 `Assets/Model`）、`Assets/Model` 目录或 release `.7z` 压缩包；复制 `item.onnx/item.csv/gridIcon.onnx/items.csv/avatar.onnx/avatar.csv` 并写 `manifest.json`（md5/sha256/size、BetterGI 版本、ONNX 输入输出、CSV 行数/维度/页签）；`--verify` 用 onnxruntime 建 session 校验 I/O 名并全量校验 CSV embedding；`--check` 校验已导入目录（缺文件/大小/哈希/manifest 行数） |
+| `server/sash/ui_models.py` | 运行时模型注册表：`LUMINE_UI_MODELS_DIR`（默认 `server/sash/ui_assets/models/bettergi`）、`LUMINE_ONNX_PROVIDER=cpu|cuda|dml`（默认 cpu；不可用时回退 cpu 并记 warning）、按 manifest mtime 缓存 ONNX session、md5 校验、`models_summary()` 输出 `/health.models`；所有异常收敛为 `available/loaded=false + errors`，不向服务抛错 |
+| `server/sash/ui_service.py` | `SERVICE_VERSION=3`；`/health` 新增 `models` 段；lifespan 预热 OCR 后顺带预热模型（`--prewarm-delay` 同样走 `_warm_all`） |
+| `server/pyproject.toml` | 依赖新增 `onnxruntime==1.32.0`（server venv 已装同版本） |
+| `server/tests/test_ui_models.py` | 12 个单测：缺目录/空目录降级、env 覆盖、provider 回退、导入复制 + manifest 哈希/CSV 统计、缺必需文件提示、缺可选文件仍成功、CSV 缺列失败、假 ONNX 在注册表降级 + `check --verify` 报错、篡改 md5 检出、真实模型集成（本机导入后不跳过）、`/health` 含 `models` |
+
+**导入与校验命令**
+
+```powershell
+# 直接从 release 压缩包导入（本机实际执行）
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --src "F:\F盘共享文件夹\BetterGI.7z" --verify
+# 已有解压目录时
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --src D:\BetterGI --verify
+# 复核已导入目录
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check --verify
+```
+
+本机（BetterGI release `0.67.2` / `BetterGI.7z`，exe 版本由脚本从 `BetterGI.exe` 读取）实测输出：
+
+```
+bettergi version: 0.67.2
+copied: 6, unchanged: 0, missing required: 0, missing optional: 0
+item.csv: 3650 prototypes, dim 256
+items.csv: 918 prototypes, dim 64
+avatar.csv: 192 prototypes, dim 256
+verification: ok
+```
+
+**实际模型/CSV 形态（与上文设计稿的差异，M1 以此为准）**
+
+- `item.onnx`：输入 `input_image` `[batch,3,125,125]` float32 → 输出 `embedding` `[batch,256]`；无自定义 metadata。
+- `gridIcon.onnx`：输入 `input_image` `[batch,3,125,125]` → 输出按名称而非位置：`class_prototypes` `[batch,64]`、`prefix_logits` `[batch,3]`、`star_logits` `[batch,6]`、`is_food_logits`；metadata `prefix_list=["", "美味的", "奇怪的"]`。
+- `avatar.onnx`：输入 `input_image` `[batch,3,115,115]` + `input_element_image` `[batch,3,64,64]` → 输出 `embedding` `[batch,256]`、`rarity_logits`、`element_logits`（7 类）；metadata `element_types`。
+- `item.csv`（3650 行，256 维）：列为 `variant_id,item_class_id,item_name,material_type,food_base_name,quality_level,weapon_state,weapon_type,page,sort_order,embedding`；`page` 为中文页签名（`武器/圣遗物/养成道具/食物/材料/小道具/贵重物品`，另有空值）。**该版本没有 `aliases` 列** → M3 `bag_meta` 不能依赖 CSV 别名列，需要时用本地同义词表补充。
+- `items.csv`（918 行，64 维）：带 BOM 表头 `标注名称,特征向量`（脚本兼容无表头情况）。
+- `avatar.csv`（192 行，256 维）：列为 `variant_id,character_id,character_name,skin_id,skin_name,element_type,weapon_type,rarity,embedding`。
+
+**`/health.models` 示例（8010 实际返回，已预热）**
+
+```json
+{
+  "available": true, "loaded": true,
+  "dir": "E:\\Lumine2-desktop\\server\\sash\\ui_assets\\models\\bettergi",
+  "provider": "cpu", "provider_requested": "cpu", "recognizer_default": "item",
+  "recognizers": {
+    "item":   {"loaded": true, "model": "item.onnx",     "prototype_file": "item.csv",  "prototypes": 3650, "dim": 256},
+    "grid":   {"loaded": true, "model": "gridIcon.onnx", "prototype_file": "items.csv", "prototypes": 918,  "dim": 64},
+    "avatar": {"loaded": true, "model": "avatar.onnx",   "prototype_file": "avatar.csv","prototypes": 192,  "dim": 256}
+  },
+  "files": {"item.onnx": {"exists": true, "md5_ok": true, "size": 6582142, "role": "item_recognizer", "required": true}},
+  "errors": [], "warnings": []
+}
+```
+
+**无模型降级**：`LUMINE_UI_MODELS_DIR` 指向空目录时 `/health` 仍返回 `ok=true`、`warmed` 正常、`templates=38`，`models.available=false, loaded=false, errors=["models_manifest_missing: run tools/import_bettergi_models.py --src <bettergi release>"]`；模型文件损坏或 `md5` 不一致时 `available` 可能为真但 `loaded=false` 并在 `errors` 中注明 `load_failed: item.onnx` / `md5_mismatch: ...`，阶段一接口不受影响。单个可选模型缺失只记入 `missing_optional`，不阻塞导入。
+
+**测试**：`server` venv 下 `python -m unittest tests.test_ui_models` → 12 tests OK；`tests.test_ui_assets tests.test_ui_state tests.test_ui_map tests.test_ui_perception tests.test_ui_models` → 48 tests OK。
+
+**M0 验收对照**：导入校验通过（`--check --verify` OK，6 文件 md5/sha256 全对，ONNX I/O 名与 CSV 行数/维度通过）✔；无模型优雅降级（单测 + 空目录 `/health` 实测）✔；依赖已在 `pyproject.toml` 声明 ✔。下一步 M1：`item_recognizer.py`（ItemV2 余弦 + GridIcon 距离）+ 单图标回放。

@@ -272,3 +272,23 @@ Stage 1 wires deterministic menu skills (`ui.observe`, `ui.return_main`, `map.te
 **Rollback**: unset or set `LUMINE_UI_TOOLS=0` to return to the legacy `<ui_click>/<ui_look>` + `/ui/locate` path. An old sidecar without the new endpoints prints `[ui_tools] disabled: sidecar lacks ...` and keeps running in legacy mode.
 
 **Limits**: `map.teleport` only handles pins visible in the current map view (zoom/drag routing is stage 3); the right-hand panel OCR takes ~2–7s per call, default skill timeout is 90s and per-request sidecar timeout 45s; candidates are ordered by distance from screen centre and only the first 8 are checked by default (`args.max_candidates`, cap 24), so lower-ranked visible pins can be missed; when the player stands right on the target pin the blue position arrow hides it. Template assets are imported locally and are not committed.
+
+### F.1 Stage-2 Model Assets (`onnxruntime`, optional)
+
+Stage 2 adds the BetterGI release `Assets/Model` assets (item icon embedding ONNX + prototype CSVs) as groundwork for `bag.scan`/`bag.count`/`bag.find`. Models are loaded from the local (git-ignored) `server/sash/ui_assets/models/bettergi/` directory; when absent the sidecar degrades gracefully and stage-1 behaviour is unchanged.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LUMINE_UI_MODELS_DIR` | `server/sash/ui_assets/models/bettergi` | Directory holding the models and `manifest.json`; pointing it at an empty directory yields `/health.models.available=false` while the service keeps running |
+| `LUMINE_ONNX_PROVIDER` | `cpu` | `cpu` / `cuda` / `dml`; unavailable providers fall back to `cpu` with the reason in `/health.models.warnings` (GPU needs `onnxruntime-gpu`; the 8000 inference server already uses most VRAM, so CPU is the default) |
+
+**Import**: from a BetterGI release (containing `Assets/Model`):
+
+```powershell
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --src "F:\...\BetterGI.7z" --verify
+server\.venv-windows\Scripts\python.exe tools\import_bettergi_models.py --check --verify
+```
+
+`--src` accepts the release root, the `Assets/Model` directory, or the release `.7z` archive (needs 7z/7za). `/health.models` reports `available`, `loaded`, `provider`, prototype counts/dims per recognizer (`recognizers.item/grid/avatar`), per-file `md5_ok`, and `errors`; the import script checks md5/sha256 of all 6 files, ONNX input/output names and CSV row counts/dims. Missing required files (`item.onnx`/`item.csv`) make the import exit non-zero with a release download hint; the 3 optional models (GridIcon and Avatar onnx/csv) only warn when absent.
+
+**Rollback**: delete `server/sash/ui_assets/models/bettergi` or point `LUMINE_UI_MODELS_DIR` at an empty directory; stage-1 endpoints and behaviour are unchanged.

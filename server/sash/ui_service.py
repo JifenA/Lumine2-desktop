@@ -3,7 +3,7 @@
 Runs next to ``sash.server`` (default 0.0.0.0:8010) and keeps OCR + icon
 grounding + UI-state / map-marker template perception off the game PC:
 
-    GET  /health            -> readiness, warm-up state, loaded templates/assets
+    GET  /health            -> readiness, warm-up state, loaded templates/assets, model status
     POST /ui/locate         -> {"image", "directives":[...]} (text/icon/template)
     POST /ui/observe        -> {"image", "want":["state","templates","map","texts","panel","buttons"]}
     POST /map/markers       -> {"image", "classes"?, "panel_open"?} -> map pins + big-map info
@@ -29,18 +29,24 @@ from starlette.concurrency import run_in_threadpool
 
 from sash import ui_assets as ua
 from sash import ui_map as um
+from sash import ui_models as umodels
 from sash import ui_state as us
 from sash.ui_perception import PerceptionEngine, decode_image
 
 SERVICE_NAME = "ui-perceive"
-SERVICE_VERSION = 2
+SERVICE_VERSION = 3
 CAPABILITIES = ["ui.locate", "ui.observe", "map.markers", "ui.click_template"]
 
 ENGINE = PerceptionEngine()
 
 
+def _warm_all() -> None:
+    ENGINE.warmup()
+    umodels.warmup()
+
+
 def start_warmup() -> threading.Thread:
-    thread = threading.Thread(target=ENGINE.warmup, name="ui-perceive-warmup", daemon=True)
+    thread = threading.Thread(target=_warm_all, name="ui-perceive-warmup", daemon=True)
     thread.start()
     return thread
 
@@ -80,6 +86,7 @@ def health():
         "templates": [template.key for template in ENGINE.templates],
         "capabilities": CAPABILITIES,
         "assets": _assets_summary(),
+        "models": umodels.models_summary(),
     }
 
 
@@ -218,7 +225,7 @@ def main(argv=None):
     parser.add_argument("--access-log", action="store_true")
     args = parser.parse_args(argv)
     if args.prewarm_delay > 0:
-        timer = threading.Timer(args.prewarm_delay, ENGINE.warmup)
+        timer = threading.Timer(args.prewarm_delay, _warm_all)
         timer.daemon = True
         timer.start()
     uvicorn.run(app, host=args.host, port=args.port, log_level="info",
