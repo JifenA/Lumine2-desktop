@@ -109,6 +109,7 @@ class FakeRemote:
 
     def __init__(self, game, *, markers=None, panels=None, templates=None, texts=None):
         self.game = game
+        self.empty_markers = 0
         self.markers = list(markers or [])
         self.panels = dict(panels or {})
         self.templates = templates or {}
@@ -132,8 +133,13 @@ class FakeRemote:
         if state == "main":
             category, flags = "main", {"in_main_ui": True}
         elif state == "big_map":
-            category, flags = "big_map", {"in_big_map": True, "closable": True}
-            templates = [] if not game.panel_open else []
+            # Real sidecar: map_close_button is visible on the plain map and
+            # covered by the detail panel once it opens.
+            category = "big_map"
+            flags = {"in_big_map": True}
+            if not game.panel_open:
+                flags["closable"] = True
+            templates = []
         elif state == "bag":
             category, bag_page, bag_label = "bag", "material", "材料"
         elif state == "prompt":
@@ -173,6 +179,9 @@ class FakeRemote:
         self.calls.append(("markers", tuple(classes or ()), bool(panel_open)))
         wanted = set(classes or ("teleport_waypoint",))
         markers = [dict(item) for item in self.markers if item.get("class") in wanted]
+        if self.empty_markers > 0:
+            self.empty_markers -= 1
+            markers = []
         return {"markers": markers, "frame_size": list(self.game.frame_size),
                 "counts": {}, "big_map": {"is_big_map": True}}
 
@@ -411,6 +420,15 @@ class MapTeleportSkillTests(unittest.TestCase):
         self.assertEqual(game.clicks, [])
         self.assertEqual(game.state, "main")
 
+    def test_waits_for_map_pins_to_render_after_opening(self):
+        # M5 remote observation: pins can appear a moment after the map frame.
+        game, remote, runtime, points = self._setup("main")
+        remote.empty_markers = 2
+        result = runtime.run(SkillCall("map.teleport", {"target": "地中之盐"}, "intent"))
+        self.assertTrue(result.ok, result.summary)
+        self.assertIn("已传送到 璃月地中之盐", result.summary)
+        self.assertEqual(game.state, "main")
+
     def test_dry_run_on_open_map_counts_candidates(self):
         game, remote, runtime, points = self._setup("big_map")
         runtime.dry_run = True
@@ -418,6 +436,10 @@ class MapTeleportSkillTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.data["markers_count"], 24)
         self.assertEqual(game.clicks, [])
+        marker_calls = [call for call in remote.calls if call[0] == "markers"]
+        self.assertTrue(marker_calls)
+        # Plain map: map_close_button visible -> panel is NOT open.
+        self.assertFalse(marker_calls[-1][2])
 
     def test_confirm_falls_back_to_go_teleport_template(self):
         game, remote, runtime, points = self._setup("big_map")

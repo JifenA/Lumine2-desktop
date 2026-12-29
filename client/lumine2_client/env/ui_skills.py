@@ -133,7 +133,7 @@ class UiSkillRuntime:
     """Local executor for the deterministic UI skills."""
 
     def __init__(self, game, remote, *, dry_run: bool = False, logger=print, regions=None,
-                 skill_timeout: float = 30.0, sleep=None, clock=None, remote_timeout: float = 30.0):
+                 skill_timeout: float = 90.0, sleep=None, clock=None, remote_timeout: float = 45.0):
         self.game = game
         self.remote = remote
         self.dry_run = bool(dry_run)
@@ -356,6 +356,16 @@ class UiSkillRuntime:
     def _flags(obs: dict) -> dict:
         return dict(((obs or {}).get("ui") or {}).get("flags") or {})
 
+    @staticmethod
+    def _panel_open(category: str, flags: dict) -> bool:
+        """Whether the big-map right-hand detail panel is covering the map.
+
+        ``closable`` is True on the plain big-map view (``map_close_button``
+        visible) and turns False once the detail panel covers that corner, so
+        on the big map ``not closable`` means the panel is showing.
+        """
+        return bool(category == "big_map" and not (flags or {}).get("closable"))
+
     def _frame_size(self, frame, obs=None):
         size = (obs or {}).get("frame_size") if isinstance(obs, dict) else None
         if isinstance(size, (list, tuple)) and len(size) == 2:
@@ -454,7 +464,7 @@ class UiSkillRuntime:
                     try:
                         marker_data = self.map_markers(
                             frame, classes=args.get("classes") or ("teleport_waypoint",),
-                            panel_open=bool(flags.get("closable")))
+                            panel_open=self._panel_open(category, flags))
                     except SkillError:
                         marker_data = None
                     if marker_data is not None:
@@ -551,6 +561,23 @@ class UiSkillRuntime:
                            next_hints=["当前界面无法识别或关闭，请人工查看游戏画面"])
 
     # ── map.teleport (v1: pins visible in the current map view) ───────────
+
+    def _wait_for_markers(self, frame, classes, *, panel_open=False, timeout: float = 3.5,
+                          poll: float = 0.4):
+        """Scan map pins, briefly retrying while the map is still drawing them.
+
+        Right after pressing M the map frame (scale button etc.) shows up
+        before the teleport pins render (observed on the remote PC in M5: 0
+        pins shortly after opening, 24 a moment later), so wait up to
+        ``timeout`` seconds before treating the view as empty.
+        """
+        marker_data = self.map_markers(frame, classes=classes, panel_open=panel_open)
+        deadline = self._now() + max(0.0, float(timeout))
+        while not marker_data.get("markers") and self._now() < deadline:
+            self.wait(poll)
+            frame = self.capture()
+            marker_data = self.map_markers(frame, classes=classes, panel_open=panel_open)
+        return frame, marker_data
 
     def _marker_classes(self, args: dict, target: str) -> list[str]:
         explicit = args.get("classes")
@@ -702,7 +729,8 @@ class UiSkillRuntime:
         if self.dry_run:
             marker_data = None
             try:
-                marker_data = self.map_markers(frame, classes=classes, panel_open=bool(flags.get("closable")))
+                frame, marker_data = self._wait_for_markers(
+                    frame, classes, panel_open=self._panel_open(category, flags))
             except SkillError:
                 marker_data = None
             count = len(marker_data.get("markers", [])) if isinstance(marker_data, dict) else 0
@@ -732,7 +760,11 @@ class UiSkillRuntime:
                     break
             frame = self.wait_stable(timeout=0.4, interval=0.12) if attempts else frame
             frame_size = self._frame_size(frame, obs)
-            marker_data = self.map_markers(frame, classes=classes, panel_open=False)
+            marker_data = self.map_markers(frame, classes=classes,
+                                           panel_open=self._panel_open(category, self._flags(obs)))
+            if attempts == 0 and not marker_data.get("markers"):
+                frame, marker_data = self._wait_for_markers(
+                    frame, classes, panel_open=self._panel_open(category, self._flags(obs)))
             markers = self._sort_markers(marker_data.get("markers", []), frame_size)
             remaining = [item for item in markers
                          if not any(abs(int(item["point"][0]) - tx) <= 8 and abs(int(item["point"][1]) - ty) <= 8
@@ -879,4 +911,4 @@ __all__ = [
     "AUTHORITATIVE_PREFIX", "SKILL_TIMEOUT_DEFAULT", "SkillCall", "SkillError", "SkillResult",
     "UiSkillRuntime", "breadcrumb_matches", "format_tool_message", "format_tool_result",
 ]
-SKILL_TIMEOUT_DEFAULT = 30.0
+SKILL_TIMEOUT_DEFAULT = 90.0

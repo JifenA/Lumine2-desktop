@@ -271,4 +271,4 @@ Stage 1 wires deterministic menu skills (`ui.observe`, `ui.return_main`, `map.te
 
 **Rollback**: unset or set `LUMINE_UI_TOOLS=0` to return to the legacy `<ui_click>/<ui_look>` + `/ui/locate` path. An old sidecar without the new endpoints prints `[ui_tools] disabled: sidecar lacks ...` and keeps running in legacy mode.
 
-**Limits**: `map.teleport` only handles pins visible in the current map view (zoom/drag routing is stage 3); panel recognition uses full-screen OCR (several seconds; default skill timeout 30s); template assets are imported locally and are not committed.
+**Limits**: `map.teleport` only handles pins visible in the current map view (zoom/drag routing is stage 3); the right-hand panel OCR takes ~2–7s per call, default skill timeout is 90s and per-request sidecar timeout 45s; candidates are ordered by distance from screen centre and only the first 8 are checked by default (`args.max_candidates`, cap 24), so lower-ranked visible pins can be missed; when the player stands right on the target pin the blue position arrow hides it. Template assets are imported locally and are not committed.

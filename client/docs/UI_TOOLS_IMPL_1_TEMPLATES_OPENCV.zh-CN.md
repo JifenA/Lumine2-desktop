@@ -404,7 +404,7 @@ resume_inference_with(frame, tool_text)   # 工具调用轮不走 refresh_action
   ```
   文本前可加一句「以下为客户端工具实测结果，以此为准，忽略此前对界面的猜测」。
 - 日志：在 `observations` 记录 `record["ui_skill"] = {"name":..., "args":..., "result":...}`，并打印 `[ui_skill] ...`。
-- 失败/超时安全：技能超时（默认 30s）强制放弃并恢复主循环；`ui.return_main` 失败时打印人工介入提示，不继续盲操作。
+- 失败/超时安全：技能超时（默认 90s，M5 远程实测后由 30s 上调；单次 sidecar 请求默认 45s）强制放弃并恢复主循环；`ui.return_main` 失败时打印人工介入提示，不继续盲操作。
 
 ### 5.6 `cli.py`
 
@@ -476,7 +476,7 @@ resume_inference_with(frame, tool_text)   # 工具调用轮不走 refresh_action
 - **测试**：新增 `server/tests/test_ui_assets.py`、`test_ui_state.py`、`test_ui_map.py`（含 TestClient 接口测试）与 `server/tests/data/ui/map_panel_ocr.json`；`python -m unittest tests.test_ui_assets tests.test_ui_state tests.test_ui_map tests.test_ui_perception` 共 **34 tests OK**；依赖本地模板与截图样本的用例在缺失时自动 skip。
 - **M3+**：客户端 `ui_remote`/`ui_skills`、`run.py` 技能门控与 `<tool_result>` 回灌已在 M3–M4 完成（见第 10 节）；远程 probe 暂缓。`/ui/observe` 在仅请求 `panel`（不含 `texts`）时改为只 OCR 右侧面板 ROI（自 x=1300/1920 起裁剪，保留 JPEG 下可检出的关闭 X），真实 sidecar 实测 1.6–6.5s（整屏约 9.6s），字段 title/breadcrumb/confirm/close 均正确；新增 2 个单测。
 
-## 10. 实现状态（2026-12-29，M3–M4 已完成；M5 远程实测暂缓）
+## 10. 实现状态（2026-12-29，M3–M4 已完成；M5 远程实测见第 11 节）
 
 - **M3 客户端**：
   - `client/lumine2_client/env/ui_remote.py`：新增 `observe()`、`map_markers()`、`click_template()`（最小 schema 校验、`frame_size` 回填、`roi` 透传）与 `service_capabilities` / `missing_capabilities` 能力检查；旧 `locate` 不变。
@@ -490,4 +490,33 @@ resume_inference_with(frame, tool_text)   # 工具调用轮不走 refresh_action
   - `client/lumine2_client/cli.py`：`ui_tool_switches()` + 启动状态/降级警告；`docs/CONFIGURATION*.md` 增补 F 节开关、用法与回滚。
 - **测试**：新增 `client/tests/test_ui_skills.py`（20 例：return_main 各状态/dry-run/失败、map.teleport 跳过不匹配面板/模板回退/未找到/焦点丢失/远端失败/对话拒绝）、`test_ui_intent.py`（路由正反例、`parse_ui_calls` 容错、名称匹配）、`test_ui_remote.py` 扩充（新接口与能力检查）、`test_ui_tools_loop.py`（离线 stub 模型 E2E：启动指令→技能→`<tool_result>` 回灌→模型 `<ui_call>`→二次技能→无 `refresh_action`；旧 sidecar 降级；默认关闭）；`D:/Python312/python.exe -m unittest` 全部通过（见工作日志汇总）。
 - **补充验证（本机）**：真实 8010 sidecar 上 `RemoteUiClient.observe/map_markers/click_template` 冒烟通过（地图帧 → `big_map`、zoom_ratio 0.5、24 个锚点、`page_close_white` → (1843,48)；面板帧 → `传送锚点 / 璃月地中之盐 / 传送 [1692,1007] / X [1877,35]`）；真实 8000 服务在默认配置下接受“工具结果 + 新截图”的单条 text part 请求并返回 HTTP 200 与合法动作块（4.3s，未触发思考，服务保持健康）。
-- **未做（M5）**：klvf-16 远程 probe（`--dry-run`、`--observe-map-panel`、真实传送需用户同意）暂缓。
+- **M5**：klvf-16 远程实测同日完成，`--dry-run` / `--observe-map-panel` / 真实传送均通过，并修复了实测暴露的两个问题（见第 11 节）。
+
+## 11. M5 远程实测（2026-12-29，klvf-16 实机）
+
+**环境**：klvf-16（`192.168.0.76`）交互桌面，`YuanShen.exe` pid 25824 / hwnd 9701594，客户端帧 1920×1080；本机 `192.168.0.30:8010` sidecar（warmed，38 模板，能力 `ui.locate, ui.observe, map.markers, ui.click_template`）。远程脚本 `D://Lumine2//skill_probe.py` + `run_skill_probe_task.ps1`（计划任务 `LumineSkillProbe`，参数经 `ui_click_out\skill_args.json` 传入），直接驱动真实 `UiSkillRuntime`；本地副本在 `.workbuddy/wiki_icons/map/remote/`，全部报告/截图在 `.workbuddy/wiki_icons/map/m5/`。
+
+| 场景 | 初始状态 / 目标 | 实测结果 | 证据目录 |
+| --- | --- | --- | --- |
+| `--dry-run`（主界面） | 主界面 → 演练 | `ui.observe`：主界面（`paimon_menu` 0.9995）；`map.teleport` 演练“当前在主界面，将按 M 打开地图并寻找「地中之盐」”；`dry_run_actions=[]`（零输入注入） | `m5/dry_run/` |
+| `--dry-run`（大地图） | 已开地图 → 演练 | `big_map`、`zoom_ratio=0.5`、flags `in_big_map+closable`、**24 个传送锚点**；`map.teleport` 演练报告 24 个候选；`dry_run_actions=[]` | `m5/dry_map2/` |
+| `--observe-map-panel` | 大地图 → 点中心候选 (937,407) | 面板：title `传送锚点`、breadcrumb `璃月地中之盐`、confirm `传送` [1692,1007]、close `X` [1877,35]；点 X 关闭后 `big_map`、面板 OCR 为空、锚点恢复 24 个（全程约 23s） | `m5/panel2/` |
+| 真实传送（大地图） | 目标 地中之盐 | attempts 1，9.86s，`已传送到 璃月地中之盐`，最终主界面 `in_main_ui=true`（截图显示到达地中之盐） | `m5/teleport/` |
+| 真实传送（多候选跳过） | 大地图，目标 望舒客栈 | 候选 1–4（龙脊雪山/龙脊雪山/石门/琼玑野）逐一核对面包屑→点面板 X 关闭；候选 5 `璃月望舒客栈` 命中→点「传送」→主界面；attempts 5，24.4s | `m5/teleport_wangshu/` |
+| 真实传送（主界面起始） | 主界面（归离原），目标 望舒客栈 | 按 M 开图→候选 1 命中 `璃月望舒客栈`→传送→主界面；attempts 1，7.2s | `m5/teleport_from_main_ok2/` |
+| 真实传送（大地图） | 目标 归离原 | attempts 1，主界面 `in_main_ui=true` | `m5/teleport_guili/` |
+| 负例：站在目标锚点上 | 主界面（地中之盐），目标 地中之盐 | 玩家位置箭头盖住该锚点图标→检测不到；8 个候选（龙脊雪山×2/石门/琼玑野/望舒客栈/无妄坡/苍风高地/龙脊雪山）全部核对并关闭面板，返回 `target_not_found_in_view`（66.8s），最终停在大地图无面板，无误点击 | `m5/teleport_from_main/` |
+| 负例：目标不在前 8 候选 | 主界面（望舒客栈），目标 石门 | 该视角候选为归离原/珉林/琼玑野/地中之盐/碧水原/翠玦坡/归离原/珉林（石门不在其中），返回 `target_not_found_in_view`（28.0s），最终停在大地图无面板 | `m5/teleport_shimen_fail/` |
+
+**实测暴露并修复的问题（已提交）**
+1. **`panel_open` 判反**：真实帧上纯地图 `closable=true`（`map_close_button` 可见），面板打开时该按钮被面板遮住→`closable=false`。原先 `ui.observe`/演练用 `panel_open=closable` 过滤掉右侧 x>1428 的锚点，导致 24→18。新增 `UiSkillRuntime._panel_open(category, flags)`（`big_map and not closable`）用于 `ui.observe`、`map.teleport` 演练与实跑；`test_ui_skills` 的 FakeRemote flags 改为与真实一致并断言纯地图 `panel_open=False`。
+2. **开图后锚点渲染延迟**：从主界面按 M 开图约 2s 时 `map_markers` 曾返回 0（地图按钮先出现、锚点图标稍后渲染），稍后同视野 24 个。新增 `_wait_for_markers`（首次扫描为空时最多重试 3.5s，0.4s 间隔）用于演练与实跑首轮；新增单测 `test_waits_for_map_pins_to_render_after_opening`。
+3. **超时上调**：面板 ROI OCR 实测单次 2–7s，多候选（5 个约 24s，8 个约 28–67s）；默认 `skill_timeout` 30→90s、`remote_timeout` 30→45s、`SKILL_TIMEOUT_DEFAULT=90.0`，对应文档同步更新。
+
+**已知限制（后续阶段处理）**
+- 仅支持当前地图视野内的锚点；缩放/拖拽/切地区寻址属阶段三 `map.travel`。
+- 玩家站在目标锚点正上方时，蓝色位置箭头会遮挡锚点图标导致找不到（实测负例）；需先走开或换目标。
+- 候选按离屏幕中心距离排序，默认 `max_candidates=8`（参数可调，上限 24）；多锚点视角中排在后面的可见锚点会被漏掉（石门负例）；90s 超时按实测 OCR 速度约够 10–12 个候选。
+- OCR 耗时波动较大（2–7s/次），是进一步扩大候选数的瓶颈。
+- 远程 probe 为覆盖多候选显式设了 `skill_timeout=180s`；真实客户端默认 90s（上面的成功/失败用例耗时 7–67s，均在 90s 内）。
+- 测试：修改后 `client` 全套 `158 tests OK (skipped=3)`；服务端本轮未改动。
